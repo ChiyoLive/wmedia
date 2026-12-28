@@ -277,7 +277,7 @@ fn skip_probe_matches_reconstructed_distortion_for_all_pixel_phases_and_crops() 
         width: 50.try_into().unwrap(),
         height: 50.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut picture = Picture::new(size, dsp);
     let mut reference = Picture::new(size, dsp);
     for component in std::iter::once(&mut reference.y).chain(&mut reference.uv) {
@@ -323,7 +323,7 @@ fn structural_cost_penalizes_blur_but_keeps_dc_and_ignores_padding() {
         width: 10.try_into().unwrap(),
         height: 14.try_into().unwrap(),
     };
-    let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
     let y = &mut picture.y;
     let mut data = [255; 14 * 12];
     for row in data.as_chunks_mut::<12>().0 {

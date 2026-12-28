@@ -1,4 +1,4 @@
-use wmedia_dsp::h264::{Block, hadamard, inverse};
+use wmedia_dsp::h264::{self, Block, hadamard, hadamard4, inverse};
 
 // Three normalization classes: even/even, mixed, odd/odd.
 // Flat scaling matrix. Forward multipliers approximate the normalized
@@ -55,13 +55,12 @@ impl Quant {
     }
 
     pub fn quantize(&self, block: Block) -> Block {
-        std::array::from_fn(|i| round_level(block[i], self.mul[i], self.shift))
+        h264::quantize(&block, &self.mul, (1 << self.shift) / 3, self.shift)
     }
 
     // Unsigned nearest levels for the trellis, before its rate penalty.
     pub(super) fn nearest(&self, block: &Block) -> Block {
-        let bias = 1 << (self.shift - 1);
-        std::array::from_fn(|i| (block[i].abs() * self.mul[i] + bias) >> self.shift)
+        h264::nearest_levels(block, &self.mul, self.shift)
     }
 
     pub(super) fn scale(&self, i: usize) -> i32 {
@@ -69,7 +68,7 @@ impl Quant {
     }
 
     pub fn reconstruct(&self, levels: &Block, dc: Option<i32>) -> Block {
-        let mut scaled = std::array::from_fn(|i| levels[i] * self.scale[i]);
+        let mut scaled = h264::rescale(levels, &self.scale, 0, 0);
         if let Some(dc) = dc {
             scaled[0] = dc;
         }
@@ -77,7 +76,7 @@ impl Quant {
     }
 
     pub fn unrounded(&self, levels: &Block) -> Block {
-        wmedia_dsp::h264::inverse_unrounded(std::array::from_fn(|i| levels[i] * self.scale[i]))
+        h264::inverse_unrounded(h264::rescale(levels, &self.scale, 0, 0))
     }
 
     // QP >= 12 makes the dequantized coefficients multiples of four.
@@ -98,19 +97,23 @@ impl Quant {
             table
         };
         let factor = change * (self.scale[pos] >> 2);
-        std::array::from_fn(|i| (base[i] + factor * PRODUCTS[pos][i] + 32) >> 6)
+        h264::inverse_step(base, &PRODUCTS[pos], factor)
+    }
+
+    // Retain the full forward transform until the final rounding shift.
+    pub fn luma_dc(&self, dc: Block) -> (Block, Block) {
+        let shift = self.shift + 2;
+        let levels = h264::quantize(&hadamard4(dc), &[self.mul[0]; 16], (1 << shift) / 3, shift);
+        let scaled = h264::rescale(&hadamard4(levels), &[self.scale[0]; 16], 0, 2);
+        (levels, scaled)
     }
 
     pub fn chroma_dc(&self, dc: [i32; 4]) -> ([i32; 4], [i32; 4]) {
-        let levels = hadamard(dc).map(|v| round_level(v, self.mul[0], self.shift + 1));
-        let scaled = hadamard(levels).map(|v| (v * self.scale[0]) >> 1);
+        let shift = self.shift + 1;
+        let levels = h264::quantize(&hadamard(dc), &[self.mul[0]; 4], (1 << shift) / 3, shift);
+        let scaled = h264::inverse_chroma_dc(levels, self.scale[0], 1);
         (levels, scaled)
     }
-}
-
-fn round_level(v: i32, mul: i32, shift: u32) -> i32 {
-    let bias = (1 << shift) / 3;
-    v.signum() * ((v.abs() * mul + bias) >> shift)
 }
 
 pub(super) const SCAN: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
@@ -148,28 +151,5 @@ fn single_level_updates_match_full_inverse() {
                 }
             }
         }
-    }
-}
-
-// H.264 §8.5.10. The 4x4 DC Hadamard is its own inverse up to a factor
-// of 16. Keep full precision until quantization on the forward path.
-fn hadamard4(mut block: Block) -> Block {
-    let pass =
-        |[a, b, c, d]: [i32; 4]| [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d];
-    for row in block.as_chunks_mut::<4>().0 {
-        *row = pass(*row);
-    }
-    for i in 0..4 {
-        [block[i], block[i + 4], block[i + 8], block[i + 12]] =
-            pass([block[i], block[i + 4], block[i + 8], block[i + 12]]);
-    }
-    block
-}
-
-impl Quant {
-    pub fn luma_dc(&self, dc: Block) -> (Block, Block) {
-        let levels = hadamard4(dc).map(|v| round_level(v, self.mul[0], self.shift + 2));
-        let scaled = hadamard4(levels).map(|v| (v * self.scale[0] + 2) >> 2);
-        (levels, scaled)
     }
 }

@@ -73,7 +73,7 @@ Rules:
 
 The Rust 2024 Cargo workspace exposes `wmedia_core` by default through the `wmedia` facade. Everything else is enabled by [feature](#features), for example `h264_enc` or `mp4_demux`. Default software implementations stay pure Rust. Platform APIs and native third-party libraries require separate opt-ins. No path links or bundles FFmpeg or x264.
 
-Core contracts, CPU pools, time conversion, H.264 encoding with scalar and NEON kernels, [muxing and demuxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
+Core contracts, CPU pools, time conversion, H.264 encoding with portable, NEON and AVX2 kernels, [muxing and demuxing](crates/wmedia_format/README.md) and the [benchmark harness](crates/wmedia_bench/README.md) are implemented. The P0 intra-only constructor remains available. P1 live encoding uses Constrained Baseline, one CAVLC slice, one short-term reference, 16×16 full-pel search, P_Skip and in-loop deblocking. Rate control includes fixed QP, an initial spatial-activity CRF heuristic and CBR/VBV refilled at the nominal frame interval. Retry over-budget pictures at higher QP and return the input if they still cannot fit. No HRD signalling or wall-clock rate guarantee is provided.
 
 P2.2 exposes the profile and `Tools` in `H264Config`. `H264Config::basic` keeps the integer-motion CAVLC control. Main and High use CABAC. Subpixel search, mode decisions and spatial AQ are independently selectable. The [single-threaded scalar measurements](crates/wmedia_bench/research/video/enc/mac/acceptance.md#before-the-presets) track bitrate, quality and compute cost. The [Apple Silicon comparison](crates/wmedia_bench/research/video/enc/mac/kernels.md) uses High with CABAC, adaptive 4×4 and 8×8 luma transforms and independent row slices. Each frame commits only after all slices fit the VBV budget. There is no inter-frame queue. Frame parallelism and real-time acceptance remain open.
 
@@ -88,10 +88,12 @@ flowchart TD
     facade --> audio["wmedia_audio"]
     facade --> audiofile["wmedia_audio_file"]
     audiofile --> fmt
+    audiofile --> dsp
     audiofile --> audio
     audiofile --> opus["wmedia_opus"]
     audiofile --> vorbis["wmedia_vorbis"]
     vorbis --> dsp
+    opus --> dsp
     fmt --> vorbis
     audiofile --> aac
     audiofile --> core
@@ -133,7 +135,7 @@ flowchart TD
 | `wmedia_format` | sans-IO containers and per-reader mappings. See [supported inputs and outputs](#72-formats-in-the-first-release) | core, aac, av1, h264, h265, vp9, opus and vorbis headers |
 | `wmedia_scale` | Pixel format conversion and scaling | core, dsp |
 | `wmedia_vorbis` | Vorbis I modes, packet timing and optional mono and stereo synthesis | core, dsp |
-| `wmedia_audio_file` | Selected file track decoding and sample trimming | core, format, audio, aac, opus, vorbis |
+| `wmedia_audio_file` | Selected file track decoding and sample trimming | core, dsp, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC encoder and decoder, optional HE-AAC decoder, stereo downmix; later resampling | core, aac, dsp |
 | `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core, dsp (with a codec) |
 | `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
@@ -302,9 +304,9 @@ The [P2.11 coefficient experiment](crates/wmedia_bench/research/video/enc/common
 
 ### 5.1 DSP kernels and runtime dispatch (`wmedia_dsp`)
 
-In the [P2.3 profiles](crates/wmedia_bench/research/video/enc/mac/kernels.md#which-kernels-matter), interpolation and sample reads accounted for 62–80% of encoder samples with all coding tools enabled. Each encoder session calls `wmedia_dsp::h264::DspFns::detect()` once. Little-endian AArch64 selects the accelerated table when NEON is available. Other platforms use `DspFns::scalar()`, which remains independently accessible for bit-exact verification.
+In the [P2.3 profiles](crates/wmedia_bench/research/video/enc/mac/kernels.md#which-kernels-matter), interpolation and sample reads accounted for 62–80% of encoder samples with all coding tools enabled. Each encoder session calls `wmedia_dsp::h264::DspFns::detect()` once. Little-endian AArch64 selects the accelerated table when NEON is available. x86-64 can select AVX2. Other configurations use `DspFns::portable()`. Both this table and the decoder’s `BlockFns::portable()` use the [shared base](crates/wmedia_dsp/src/h264/portable/mod.rs) for bit-exact verification and fallback. The base uses the vector level guaranteed at build time, with no per-block feature detection.
 
-The [first NEON kernels](crates/wmedia_bench/research/video/enc/mac/kernels.md#motion-search-and-prediction) handle 4×4 luma prediction and full or staggered SAD at width 16. Blocks need two samples above and to the left and three below and to the right. If any margin is missing, scalar code handles the block without requiring external padding. Diagonal interpolation preserves signed 16-bit first-pass values, widens the second pass to 32 bits and rounds and clips only at the end.
+The [first NEON kernels](crates/wmedia_bench/research/video/enc/mac/kernels.md#motion-search-and-prediction) handle 4×4 luma prediction and full or staggered SAD at width 16. Blocks need two samples above and to the left and three below and to the right. If any margin is missing, the portable kernel handles the block without requiring external padding. Diagonal interpolation preserves signed 16-bit first-pass values, widens the second pass to 32 bits and rounds and clips only at the end.
 
 - `Plane8` borrows a `wmedia_core::Plane` and validates dimensions, stride and the final row. Search scores only visible source pixels. Prediction uses the entire coded reference. The integer footprint must fit and outlying filter taps replicate edge pixels.
 - `luma_4x4` and `chroma_4x4` take absolute positions in quarter and eighth samples respectively. Dispatch once per fractional prediction block. Integer copies can be inlined.
@@ -321,18 +323,37 @@ Kernels in the first release:
 - Deblocking filter (luma/chroma, strong/weak)
 - Intra prediction (all directions)
 - Variance (for AQ)
-- [Pixel conversion](crates/wmedia_dsp/README.md#cpu-pixel-conversion) for `wmedia_scale`. AVX2 and little-endian NEON accelerate UV layout changes. Color transforms and filtering use portable code. The WebAssembly build currently uses the scalar path.
-- [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations) shared by AAC and Vorbis. AVX2 rotates eight complex samples at a time on x86-64. Other CPUs use the portable rotations.
-- [Opus pitch correlation](crates/wmedia_dsp/README.md#opus-pitch-correlation) for SILK and CELT. The optional `opus` feature uses `fearless_simd` for dispatch and vector operations across lags. Each lag preserves the scalar order of multiplication and addition.
+- [Pixel conversion](crates/wmedia_dsp/README.md#cpu-pixel-conversion) for `wmedia_scale`. UV layout, color transforms and filtering use a common `fearless_simd` base.
+- [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations) shared by AAC and Vorbis. The rotations, FFT and eight-lane plan use `fearless_simd`. On x86-64, the AVX2 override rotates eight complex samples at a time.
+- [Audio operations](crates/wmedia_dsp/README.md#audio-kernels) for mixing, windows, gain and ordered products. The `audio` feature alone enables no codec. AAC-LC uses `aac` for folding, overlap-add and spectral processing. SILK and CELT use `opus` for prediction, band operations and the CELT transform. Codec crates own the bitstream, tables, history and decisions.
+- [HE-AAC](crates/wmedia_dsp/src/he_aac/mod.rs) requires both `aac_dec` and `he_aac_dec` in the decoder and the DSP crate. QMF, spectral band replication and parametric stereo kernels stay out of AAC-LC builds. The extension feature alone selects no decoder.
+- [Opus pitch correlation](crates/wmedia_dsp/README.md#opus-pitch-correlation) for SILK and CELT. The optional `opus` feature uses `fearless_simd` for dispatch and vector operations across lags. Each lag preserves sample order and separate multiplication and addition. The final one to three lags use local scalar arithmetic.
 
-Every kernel must have:
+#### DSP policy for every package
 
-1. A **scalar reference implementation**, the single source of truth for correctness.
-2. SIMD implementations for AVX2 (x86_64), NEON (aarch64) and simd128 (wasm32), using `std::arch` directly or through `fearless_simd` for Opus.
-3. A **proptest** asserting that, on random inputs, the SIMD implementation is **bit-exact** with the scalar one.
-4. Its own micro-benchmark (criterion).
+Every vectorizable DSP kernel uses `fearless_simd` as its base implementation. It provides cross-platform execution, fallback without SIMD, the output reference for specializations and the internal performance baseline. **Do not maintain a separate pure scalar implementation**, including a second complete algorithm in tests. Scalar and vector code can both contain algorithm errors. Duplicating the algorithm cannot establish correctness and duplicates the library's fallback work.
 
-Start with intrinsics everywhere. Use `asm!` for individual kernels only when profiling proves it necessary. Do not use `portable_simd` (it requires nightly).
+Use scalar code for short inputs, partial vectors, edge handling and inherently sequential work where it is simpler or faster. These local paths belong to the same kernel. Test the transition at each vector width and require identical results regardless of grouping.
+
+1. **Verify the base independently.** Use public specifications, official vectors, independently derived expected values and property tests. Define rounding, border and sampling rules in the package contract where standards leave choices open. Exercise fallback, short inputs, tails, alignment, crops, strides and guard bytes. Never derive expected values solely from the implementation under test.
+2. **Verify specializations per platform.** Exercise supported backends on x86-64, AArch64 (including Apple M series) and wasm32. Run the same suite on native kernels and require bit-exact equality with the base on random and boundary inputs. External tolerances never relax internal equality. Prefer `std::arch` and reserve `asm!` for measured needs. Avoid nightly-only `portable_simd`.
+3. **Measure before retaining a specialization.** Provide a Criterion microbenchmark per kernel. Alternate runs on the same host with identical settings and check end-to-end impact. Measure time saved relative to median base time. Reject reproducible slowdowns. Prefer the simpler base through 3% savings. Above 3% through 5%, repeat and review the kernel's share of total time and the end-to-end gain. Above 5%, prefer a beneficial specialization. External acceptance remains independent. Each point must reach 90% of the applicable industry references' throughput and meet product quality requirements.
+
+#### DSP module boundaries
+
+Group kernels in `wmedia_dsp` by codec or shared operation, then by backend, then by task. Keep the public names in the parent module. Codecs and converters own stream state, scheduling, format validation and sampling plans. They pass data and parameters to DSP without selecting an instruction set.
+
+| Module | Responsibility |
+|---|---|
+| `mod.rs`, `types.rs` | Public exports, shared data, input contracts and constants |
+| `dispatch.rs` | Validate kernel inputs, select the backend, choose common fallbacks and handle shared tails |
+| `portable/` | Complete base kernels using `fearless_simd`, with no dependency on a native backend |
+| `x86/avx2`, `aarch64/neon`, `wasm/simd128`, … | Only measured overrides. Each backend owns instruction-specific preconditions and memory safety. Keep unsafe operations local to that backend |
+| Module tests and `tests/` | Independent expectations, forced fallback, cross-backend equality and buffer guards |
+
+Select capabilities once per session or plan where possible. For large sets, start with the portable function table and override individual entries. Optional batch accelerators can remain absent if the caller has an equivalent path. Keep dispatch outside the inner loop. A single portable kernel can use a direct call and a small module can omit unused layers. Backends do not call one another. Shared interfaces, dispatch and portable arithmetic use safe Rust.
+
+Separate structural moves from algorithm changes. Compare outputs and timings with the preceding revision before replacing a base or retiring a specialization. The first examples are [Opus correlation](crates/wmedia_dsp/src/opus/mod.rs) and [Scale's pixel kernels](crates/wmedia_dsp/src/pixel/mod.rs). The [H.264 tables](crates/wmedia_dsp/src/h264/dispatch.rs) share base kernels between the encoder and decoder. The rule also covers [VP8](crates/wmedia_dsp/src/vp8/mod.rs), [VP9](crates/wmedia_dsp/src/vp9/mod.rs) and [file audio](crates/wmedia_dsp/README.md#file-audio-kernels). No legacy package is exempt.
 
 ### 5.2 Memory layout
 
@@ -345,7 +366,7 @@ Start with intrinsics everywhere. Use `asm!` for individual kernels only when pr
 - Safe entry points validate extents, strides, overflow and vector reads or require validated views. Prove bounds for `get_unchecked` in every build. Use `debug_assert!` only as a diagnostic.
 - `unsafe` is concentrated in `wmedia_dsp` and a few internal codec modules; every `unsafe` block must carry a `// SAFETY:` comment.
 - SIMD and `unsafe` inside a library we depend on (§3.2) are exempt from the previous rule. Conformance tests and tests with damaged data cover them.
-- CI runs the scalar paths under Miri, and fuzzes decoders and demuxers with cargo-fuzz.
+- Exercise portable fallbacks and scalar tails under Miri. Fuzz decoders and demuxers with cargo-fuzz.
 
 ### 5.4 Threading model
 
@@ -631,8 +652,8 @@ For file playback, [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) acc
 | libaom | BSD-2-Clause | 2026-12 | Its test streams check the AV1 decoder |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM demuxing |
 | nv-codec-headers | MIT (per header) | 13.1.15.0 / 2026-12 | NVENC API definitions, translated to Rust |
-| [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | Scalar Rust algorithms and tables adapted into `wmedia_opus` |
-| [fearless_simd](https://github.com/linebender/fearless_simd) | Apache-2.0 OR MIT | 1.4.0 | SIMD dispatch and vectors for Opus pitch correlation under Apache-2.0 |
+| [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | Rust algorithms and tables adapted into `wmedia_opus` and [`wmedia_dsp`](crates/wmedia_dsp/NOTICE) |
+| [fearless_simd](https://github.com/linebender/fearless_simd) | Apache-2.0 OR MIT | 1.4.0 | DSP vectors, dispatch and fallback under Apache-2.0 |
 | libopus (xiph/opus) | BSD-3-Clause | 1.6.1 | Source for Opus algorithms and codec controls. Independent reference for interoperability, speed and quality |
 | `openh264` crate (openh264 binding) | BSD-2-Clause | 0.9.10 / 2026-11 | Optional benchmark baseline |
 | bytes | MIT | 1.12.2 / 2026-11 | Data carrier for `Packet` |
@@ -733,6 +754,6 @@ Track audio positions in samples with time base `1/sample_rate`. Rescale cumulat
 
 - Rust edition 2024; the MSRV is set at the first release. [rust-toolchain.toml](rust-toolchain.toml) pins one stable minor version for development and CI.
 - Naming: crates, modules and files always use underscores (`wmedia_h264_enc`).
-- Initial CI runs native release tests, wasm compilation, clippy, rustfmt, rustdoc and cargo-deny license checks. Add Miri for scalar paths, periodic cargo-fuzz and browser execution as implementations land.
+- Initial CI runs native release tests, wasm compilation, clippy, rustfmt, rustdoc and cargo-deny license checks. Add Miri for fallback paths and scalar tails, periodic cargo-fuzz and browser execution as implementations land.
 - Performance regressions: `wmedia_bench` runs on fixed machines and reports fps and BD-rate changes on PRs. Decoders and encoders report their speed relative to FFmpeg, the software encoder also its bitrate for the same quality, and keep every record.
 - Documentation: every public API needs rustdoc; each crate's README states its scope and non-goals.

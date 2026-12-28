@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 wmedia_core.workspace = true
 wmedia_dsp = { workspace = true, features = ["pixel"] }
+
+[dev-dependencies]
+fearless_simd = { workspace = true, features = ["force_support_fallback"] }

@@ -13,10 +13,10 @@ all-features = true
 
 [features]
 aac_dec = ["dep:wmedia_aac", "dep:wmedia_audio", "wmedia_audio/aac_dec", "wmedia_format/aac_dec"]
-flac_dec = []
+flac_dec = ["wmedia_dsp/flac"]
 # HE-AAC v1 and v2. Only has an effect together with aac_dec.
 he_aac_dec = ["wmedia_audio?/he_aac_dec", "wmedia_format/he_aac_dec"]
-mp3_dec = []
+mp3_dec = ["wmedia_dsp/mp3"]
 opus_dec = ["dep:wmedia_opus", "wmedia_opus/opus_dec"]
 vorbis_dec = ["dep:wmedia_vorbis", "wmedia_vorbis/vorbis_dec"]
 
@@ -44,6 +44,7 @@ required-features = ["opus_dec"]
 wmedia_aac = { workspace = true, optional = true }
 wmedia_audio = { workspace = true, optional = true }
 wmedia_core.workspace = true
+wmedia_dsp = { workspace = true, features = ["pcm"] }
 wmedia_format = { workspace = true, features = ["demux"] }
 wmedia_opus = { workspace = true, optional = true }
 wmedia_vorbis = { workspace = true, optional = true }

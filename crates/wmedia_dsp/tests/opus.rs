@@ -1,7 +1,7 @@
 //! Check Opus lag ordering, sample rounding and the exact buffer footprint.
 #![cfg(all(feature = "opus", not(target_arch = "wasm32")))]
 use proptest::prelude::*;
-use wmedia_dsp::opus::{pitch_xcorr, pitch_xcorr_scalar};
+use wmedia_dsp::opus::pitch_xcorr;
 
 fn check(x: &[f32], y: &[f32], lags: usize) {
     let mut reference = vec![0.0f32; lags];
@@ -10,13 +10,11 @@ fn check(x: &[f32], y: &[f32], lags: usize) {
             *sum += a * y[i + k];
         }
     }
-    for kernel in [pitch_xcorr_scalar, pitch_xcorr] {
-        let mut actual = vec![f32::NAN; lags + 2];
-        kernel(x, y, &mut actual[1..1 + lags]);
-        assert!(actual[0].is_nan() && actual[lags + 1].is_nan());
-        for (k, (a, b)) in actual[1..].iter().zip(&reference).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "lag {k} of {lags}, n={}", x.len());
-        }
+    let mut actual = vec![f32::NAN; lags + 2];
+    pitch_xcorr(x, y, &mut actual[1..1 + lags]);
+    assert!(actual[0].is_nan() && actual[lags + 1].is_nan());
+    for (k, (a, b)) in actual[1..].iter().zip(&reference).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "lag {k} of {lags}, n={}", x.len());
     }
 }
 
@@ -65,10 +63,4 @@ fn pitch_search_and_linear_prediction() {
 #[should_panic]
 fn one_sample_short() {
     pitch_xcorr(&[1.; 40], &[1.; 103], &mut [0.; 65]);
-}
-
-#[test]
-#[should_panic]
-fn scalar_one_sample_short() {
-    pitch_xcorr_scalar(&[1.; 40], &[1.; 103], &mut [0.; 65]);
 }

@@ -333,7 +333,7 @@ impl AacEncoder {
                 let mut thresholds = [0f32; 49];
                 let thresholds = &mut thresholds[..model.bands];
                 model.thresholds(&energies[w], thresholds);
-                psy::limit_pre_echo(thresholds, previous);
+                wmedia_dsp::aac::limit_pre_echo(thresholds, &mut previous[..model.bands]);
                 if let Some(f) = &t.filters[w] {
                     tns.apply(f, spec);
                 }
@@ -397,21 +397,14 @@ impl AacEncoder {
             let (tl, tr) = (left.bands[b].threshold, right.bands[b].threshold);
             // Both outputs receive the noise of mid and of side.
             let shared = tl.min(tr) / 2.;
-            let (mut mid, mut side) = (0., 0.);
-            for (l, r) in l.iter().zip(&*r) {
-                let (m, s) = ((l + r) / 2., (l - r) / 2.);
-                mid += m * m;
-                side += s * s;
-            }
+            let (mid, side) = wmedia_dsp::audio::stereo_energy(l, r, 0.5);
             let separate = (1. + psy::energy(l) / tl) * (1. + psy::energy(r) / tr);
             // A small preference, since one image is rarely split over bands.
             if (1. + mid / shared) * (1. + side / shared) >= separate * 1.2 {
                 continue;
             }
             self.mid_side[b] = true;
-            for (l, r) in l.iter_mut().zip(r) {
-                (*l, *r) = ((*l + *r) / 2., (*l - *r) / 2.);
-            }
+            wmedia_dsp::audio::mid_side(l, r, 0.5);
             left.bands[b].threshold = shared;
             right.bands[b].threshold = shared;
         }
@@ -663,10 +656,7 @@ impl Encoder for AacEncoder {
             let input = block.channel(c).unwrap_or_default();
             // 16-bit scale, as the thresholds expect. The comparison also
             // turns NaN into silence.
-            t.pcm.extend(input.iter().map(|&x| {
-                let x = if x.is_nan() { 0. } else { x };
-                x.clamp(-8., 8.) * 32768.
-            }));
+            wmedia_dsp::aac::append_pcm(&mut t.pcm, input);
         }
         Ok(())
     }

@@ -16,4 +16,4 @@ vorbis_dec = ["dep:wmedia_dsp"]
 
 [dependencies]
 wmedia_core.workspace = true
-wmedia_dsp = { workspace = true, optional = true, features = ["dct4"] }
+wmedia_dsp = { workspace = true, optional = true, features = ["vorbis"] }

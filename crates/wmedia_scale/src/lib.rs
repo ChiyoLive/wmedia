@@ -102,7 +102,7 @@ pub struct Options {
     /// Resampling kernel.
     pub filter: Filter,
     /// Force portable kernels for differential testing.
-    pub scalar: bool,
+    pub portable: bool,
 }
 
 /// Side of a failing conversion.
@@ -204,8 +204,8 @@ impl Plan {
             full,
             chroma,
             matrix,
-            layout: if options.scalar {
-                Layout::scalar()
+            layout: if options.portable {
+                Layout::portable()
             } else {
                 Layout::detect()
             },
@@ -227,7 +227,7 @@ impl Plan {
         self.full.iter().chain(&self.chroma).map(Grid::bytes).sum()
     }
 
-    /// Number of chroma pairs in a vector, one for the portable layout kernels.
+    /// Number of chroma pairs per full layout block.
     pub fn layout_width(&self) -> usize {
         self.layout.width()
     }

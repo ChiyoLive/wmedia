@@ -14,6 +14,8 @@ class ScaleTests(unittest.TestCase):
     def rows(self, reference, candidate=False):
         protocol = ("scale/v1/generated-1080p" if reference == "scalar" else
                     "scale/v2/libyuv@" + "a" * 64)
+        if reference == "portable":
+            protocol = scale.PORTABLE
         names = ["wmedia", reference]
         if candidate:
             protocol += "/candidates/yuv-X+pic-scale-Y"
@@ -25,6 +27,22 @@ class ScaleTests(unittest.TestCase):
             rows.extend(scale.RECORDS.rows(SimpleNamespace(rounds=3), version() | {name: "1"}, metrics,
                                            protocol=protocol, backend=name, case="rgba-i420", frames="30"))
         return rows
+
+    def test_portable_reference_is_not_a_scalar_history(self):
+        rows = self.rows("portable")
+        self.assertIn("portable", scale.table(rows))
+        self.assertNotIn("scalar", scale.table(rows))
+        for row in rows:
+            row["protocol"] = scale.SCALAR
+        with self.assertRaisesRegex(ValueError, "backend"):
+            scale.table(rows)
+        with self.assertRaisesRegex(ValueError, "historical"):
+            scale.measure(SimpleNamespace(frames=1, action="speed", reference="scalar"))
+
+    def test_native_histories_keep_their_error_baseline(self):
+        old = self.rows("libyuv", True)
+        new = [dict(r, protocol=r["protocol"].replace("v2/", "v3/")) for r in old]
+        self.assertEqual(len(scale.RECORDS.points(old + new)), 4)
 
     def test_candidate_never_becomes_reference(self):
         rows = self.rows("libyuv", True)

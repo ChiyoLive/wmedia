@@ -26,8 +26,8 @@ mod native {
             16,
         )
         .unwrap();
-        let mut kernels = vec![("scalar", DspFns::scalar())];
-        if !std::ptr::eq(DspFns::detect(), DspFns::scalar()) {
+        let mut kernels = vec![("portable", DspFns::portable())];
+        if !std::ptr::eq(DspFns::detect(), DspFns::portable()) {
             kernels.push(("detected", DspFns::detect()));
         }
         for (backend, table) in kernels {
@@ -543,6 +543,120 @@ mod native {
         }
     }
 
+    fn coefficients(c: &mut Criterion) {
+        let mut group = c.benchmark_group("coefficients");
+        let block = std::array::from_fn(|i| i as i32 * 47 - 255);
+        let coeff = std::array::from_fn::<_, 64, _>(|i| i as i32 * 29 - 1000);
+        let factors = std::array::from_fn::<_, 64, _>(|i| if i % 2 == 0 { 5243 } else { 13107 });
+        let src = std::array::from_fn(|y| std::array::from_fn(|x| (x * 23 + y * 37) as u8));
+        let pred = [[119; 16]; 16];
+        let top = std::array::from_fn(|i| i as u8 * 7);
+        group.bench_function("hadamard4", |b| {
+            b.iter(|| h264::hadamard4(black_box(block)))
+        });
+        group.bench_function("quantize_chroma_dc", |b| {
+            b.iter(|| {
+                h264::quantize(
+                    black_box(&[19, -420, -31, 707]),
+                    &[black_box(8192); 4],
+                    (1 << 19) / 3,
+                    19,
+                )
+            })
+        });
+        group.bench_function("inverse_chroma_dc", |b| {
+            b.iter(|| h264::inverse_chroma_dc(black_box([7, 0, -5, 3]), black_box(192), 1))
+        });
+        group.bench_function("quantize4", |b| {
+            b.iter(|| h264::quantize(black_box(&block), black_box(&[8192; 16]), (1 << 19) / 3, 19))
+        });
+        group.bench_function("quantize8", |b| {
+            b.iter(|| h264::quantize(black_box(&coeff), black_box(&factors), (1 << 20) / 3, 20))
+        });
+        group.bench_function("nearest8", |b| {
+            b.iter(|| h264::nearest_levels(black_box(&coeff), black_box(&factors), 20))
+        });
+        group.bench_function("rescale8", |b| {
+            b.iter(|| h264::rescale(black_box(&coeff), black_box(&[25; 64]), black_box(4), 2))
+        });
+        group.bench_function("inverse_step", |b| {
+            b.iter(|| h264::inverse_step(black_box(&block), black_box(&[2; 16]), black_box(-50)))
+        });
+        group.bench_function("intra_sad8", |b| {
+            b.iter(|| {
+                h264::intra_sad(
+                    black_box(&[[129; 8]; 8]),
+                    black_box([31; 8]),
+                    black_box([203; 8]),
+                    black_box(127),
+                )
+            })
+        });
+        group.bench_function("intra_sad16", |b| {
+            b.iter(|| {
+                h264::intra_sad(
+                    black_box(&src),
+                    black_box(top),
+                    black_box(top),
+                    black_box(127),
+                )
+            })
+        });
+        group.bench_function("intra_plane", |b| {
+            b.iter(|| h264::intra_plane(black_box(&src), black_box([4032, -101, 413])))
+        });
+        group.bench_function("residual_pairs", |b| {
+            b.iter(|| h264::residual_pairs(black_box(&src), black_box(&pred)))
+        });
+        group.bench_function("edge_strength", |b| {
+            b.iter(|| h264::edge_strength(black_box(&src)))
+        });
+        group.bench_function("reconstructed_error", |b| {
+            b.iter(|| {
+                h264::reconstructed_error(
+                    black_box(&[120; 16]),
+                    black_box(&[96; 16]),
+                    black_box(&block),
+                )
+            })
+        });
+        let mut dst = src;
+        group.bench_function("add_dc8", |b| {
+            b.iter(|| h264::add_dc8(black_box(&mut dst), black_box(3), black_box(-5)))
+        });
+        group.finish();
+    }
+
+    fn preview(c: &mut Criterion) {
+        let mut group = c.benchmark_group("preview");
+        let a: [u8; 1920] = std::array::from_fn(|i| ((i * 101) ^ (i * i / 11)) as u8);
+        let b = a.map(|pixel| pixel.rotate_left(3));
+        let mut row = [0u8; 480];
+        group.bench_function("row", |ben| {
+            ben.iter(|| h264::preview_row(black_box(&mut row), black_box(&a), black_box(&b)))
+        });
+        // Keep the lengths known, as they are at the call sites.
+        fn sad<const N: usize>(a: &[u8], b: &[u8]) -> u32 {
+            let x = black_box(a.first_chunk::<N>().unwrap());
+            let y = black_box(b.first_chunk::<N>().unwrap());
+            h264::packed_sad(x, y)
+        }
+        group.bench_function("sad16", |ben| ben.iter(|| sad::<16>(&a, &b)));
+        group.bench_function("sad28", |ben| ben.iter(|| sad::<28>(&a, &b)));
+        group.bench_function("sad64", |ben| ben.iter(|| sad::<64>(&a, &b)));
+        group.bench_function("sad576", |ben| ben.iter(|| sad::<576>(&a, &b)));
+        let hist: [u16; 16] = std::array::from_fn(|i| i as u16 * 4 + 6);
+        let mut reverse = hist;
+        reverse.reverse();
+        group.bench_function("histogram", |ben| {
+            ben.iter(|| h264::histogram_sad(black_box(&hist), black_box(&reverse)))
+        });
+        group.bench_function("moments", |ben| {
+            ben.iter(|| h264::preview_moments(black_box(&a[..576]), black_box(&b[..576])))
+        });
+        group.finish();
+    }
+
     fn blocks(c: &mut Criterion) {
         let mut group = c.benchmark_group("blocks");
         let input = std::array::from_fn(|i| (i as i32 * 47) % 511 - 255);
@@ -573,8 +687,8 @@ mod native {
     // What decoders do with whole blocks in place.
     fn decoding(c: &mut Criterion) {
         let source: [u8; 32 * 21] = std::array::from_fn(|i| ((i * 101) ^ (i * i / 11)) as u8);
-        let mut kernels = vec![("scalar", BlockFns::scalar())];
-        if !std::ptr::eq(BlockFns::detect(), BlockFns::scalar()) {
+        let mut kernels = vec![("portable", BlockFns::portable())];
+        if !std::ptr::eq(BlockFns::detect(), BlockFns::portable()) {
             kernels.push(("detected", BlockFns::detect()));
         }
         for (backend, table) in kernels {
@@ -604,6 +718,17 @@ mod native {
                 let weights = black_box([40, 24]);
                 b.iter(|| table.combine(&mut picture, 32, src, 32, [16, 16], weights, 0, 6))
             });
+            for width in [8, 16] {
+                let size = [width, width];
+                group.bench_function(format!("scale_{width}"), |b| {
+                    b.iter(|| table.scale(&mut picture, 32, size, black_box(41), 1, 6))
+                });
+                group.bench_function(format!("explicit_combine_{width}"), |b| {
+                    let src = black_box(&source);
+                    let weights = black_box([14, -70]);
+                    b.iter(|| table.combine(&mut picture, 32, src, 32, size, weights, 2, 7))
+                });
+            }
             let block: [i16; 64] = std::array::from_fn(|i| ((i * 47) % 511) as i16 - 255);
             group.bench_function("add_4x4", |b| {
                 let block = black_box(block.first_chunk().expect("64 values"));
@@ -619,6 +744,8 @@ mod native {
     pub(super) fn run() {
         let mut criterion = Criterion::default().configure_from_args();
         motion(&mut criterion);
+        coefficients(&mut criterion);
+        preview(&mut criterion);
         blocks(&mut criterion);
         decoding(&mut criterion);
         criterion.final_summary();

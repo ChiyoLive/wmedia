@@ -20,6 +20,7 @@ use crate::codec::Error;
 use crate::codec::config::SampleRate;
 use crate::codec::math::CELT_SIG_SCALE;
 use crate::codec::range::{self, BIT_RESOLUTION};
+use wmedia_dsp::opus::{Preemphasis, max_abs};
 
 const BITRES: i32 = BIT_RESOLUTION as i32;
 /// The bands the tonality analysis reports leakage for.
@@ -406,13 +407,17 @@ impl Encoder {
         for ch in 0..cc {
             let need_clip = sample_max > 65536.0;
             let channel = &mut input[ch * stride..(ch + 1) * stride];
-            preemphasis(
+            Preemphasis {
+                scale: CELT_SIG_SCALE,
+                coefficient: PREEMPH,
+                clip: need_clip,
+            }
+            .apply(
                 &pcm[ch..],
                 &mut channel[OVERLAP..],
                 cc,
                 upsample,
                 &mut self.preemph_mem[ch],
-                need_clip,
             );
             channel[..OVERLAP].copy_from_slice(&self.prefilter_mem[ch][MAX_PERIOD - OVERLAP..]);
         }
@@ -1028,50 +1033,6 @@ fn bitrate_to_bits(bitrate: i32, frame_size: usize) -> i32 {
     bitrate * 6 / (6 * 48000 / frame_size as i32)
 }
 
-/// The largest magnitude in `x`.
-fn max_abs(x: &[f32]) -> f32 {
-    let mut max = 0.0f32;
-    let mut min = 0.0f32;
-    for &x in x {
-        max = math::max(max, x);
-        min = math::min(min, x);
-    }
-    math::max(max, -min)
-}
-
-/// Pre-emphasize channel 0 of the `cc` interleaved channels of `pcm` into `out`, scaled to
-/// CELT's signal range, inserting zeros to upsample and clipping when `clip`.
-fn preemphasis(
-    pcm: &[f32],
-    out: &mut [f32],
-    cc: usize,
-    upsample: usize,
-    mem: &mut f32,
-    clip: bool,
-) {
-    let n = out.len();
-    let mut m = *mem;
-    let nu = n / upsample;
-    if upsample != 1 {
-        out.fill(0.0);
-    }
-    for i in 0..nu {
-        out[i * upsample] = CELT_SIG_SCALE * pcm[cc * i];
-    }
-    if clip {
-        // Clip to avoid encoding non-portable files.
-        for i in 0..nu {
-            out[i * upsample] = math::max(-65536.0, math::min(65536.0, out[i * upsample]));
-        }
-    }
-    for x in out.iter_mut() {
-        let sample = *x;
-        *x = sample - m;
-        m = PREEMPH * sample;
-    }
-    *mem = m;
-}
-
 /// Window and transform each of the `cc` channels of `input` into `freq`, as one long MDCT
 /// or `2^lm` interleaved short ones, downmixing to `c` channels and scaling for upsampling.
 fn compute_mdcts(
@@ -1102,17 +1063,14 @@ fn compute_mdcts(
         }
     }
     if cc == 2 && c == 1 {
-        for i in 0..frame {
-            freq[i] = 0.5 * freq[i] + 0.5 * freq[frame + i];
-        }
+        let (left, right) = freq.split_at_mut(frame);
+        wmedia_dsp::opus::intensity(left, &right[..frame], 0.5, 0.5);
     }
     if upsample != 1 {
         for ch in 0..c {
             let bound = frame / upsample;
             let channel = &mut freq[ch * frame..(ch + 1) * frame];
-            for f in &mut channel[..bound] {
-                *f *= upsample as f32;
-            }
+            wmedia_dsp::audio::scale(&mut channel[..bound], upsample as f32);
             channel[bound..].fill(0.0);
         }
     }

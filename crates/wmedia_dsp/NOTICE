@@ -1,0 +1,33 @@
+Opus codec attribution
+
+The Opus kernels under src/opus/portable are adapted from
+kodecs-opus 0.3.1, by the kodecs contributors, licensed under BSD-3-Clause.
+https://github.com/moq-dev/kodecs/tree/206a671669e19ff987cd8c0cdb9755f6b3fa6bbe/kodecs-opus
+crates.io SHA-256 c28432ed0a3f9630c51ae15f1517e46b5c816ff09055147d812250e65a85100a
+
+The CELT, SILK and tonality analysis kernels in src/opus/portable follow
+the same libopus 1.6.1 algorithms. The adapted files retain their
+individual notices.
+
+See LICENSE-Opus for terms and patent grant links. Retain the copyright
+notices, conditions and disclaimer in source and binary distributions.
+
+Layer III attribution
+
+The kernels under src/mp3/portable are adapted from mp3dec 0.1.0,
+src/lib.rs (cdaaedc5ddff3304b340ef2f16914cc948f32edd), derived in turn
+from minimp3 (CC0). Copyright (c) 2025 Raph Levien. See LICENSE-mp3dec.
+
+AAC attribution
+
+The pre-echo limiter in src/aac/portable/mod.rs follows the encoder's
+adaptation of encoder/ixheaace_psy_utils.c from libxaac.
+The SBR prediction and envelope adjustment in src/he_aac/portable/sbr.rs
+and the parametric stereo processing in src/he_aac/portable/ps.rs adapt
+parts of libxaac, revision 2fbadd57bca46693b7a077bcf1513131106d960c.
+The source files are decoder/ixheaacd_sbrdec_lpfuncs.c,
+decoder/ixheaacd_esbr_envcal.c and decoder/ixheaacd_ps_dec_flt.c.
+Copyright (C) 2018, 2023, 2024 The Android Open Source Project.
+Originally developed and contributed by Ittiam Systems Pvt. Ltd, Bangalore.
+Rewritten for wmedia with vector operations across bands.
+See LICENSE-libxaac for the Apache-2.0 terms.

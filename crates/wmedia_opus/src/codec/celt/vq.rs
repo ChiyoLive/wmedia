@@ -136,9 +136,7 @@ pub(super) fn alg_quant(
 /// Scale the integer codeword `iy`, of squared norm `ryy`, into `x` with norm `gain`.
 fn normalise_residual(iy: &[i32], x: &mut [f32], ryy: f32, gain: f32) {
     let g = math::rsqrt(ryy) * gain;
-    for (x, &y) in x.iter_mut().zip(iy) {
-        *x = y as f32 * g;
-    }
+    wmedia_dsp::opus::pulses(x, iy, g);
 }
 
 /// Find the codeword of `k` pulses in `iy` nearest `x` in angle, returning its squared norm.
@@ -278,15 +276,7 @@ fn place_pulses(
 /// not `stereo`), with a quarter turn at 2^30.
 pub(super) fn stereo_itheta(x: &[f32], y: &[f32], stereo: bool) -> i32 {
     let (emid, eside) = if stereo {
-        let mut emid = 0.0f32;
-        let mut eside = 0.0f32;
-        for (&x, &y) in x.iter().zip(y) {
-            let m = x + y;
-            let s = x - y;
-            emid += m * m;
-            eside += s * s;
-        }
-        (emid, eside)
+        wmedia_dsp::audio::stereo_energy(x, y, 1.)
     } else {
         (inner_prod(x, x), inner_prod(y, y))
     };
@@ -299,9 +289,7 @@ pub(super) fn stereo_itheta(x: &[f32], y: &[f32], stereo: bool) -> i32 {
 pub(super) fn renormalise(x: &mut [f32], gain: f32) {
     let e = 1e-15 + inner_prod(x, x);
     let g = math::rsqrt(e) * gain;
-    for x in x {
-        *x *= g;
-    }
+    wmedia_dsp::audio::scale(x, g);
 }
 
 #[cfg(test)]

@@ -220,19 +220,11 @@ impl Parameters {
     }
 }
 
-/// All bands in one slot.
-#[derive(Clone, Copy)]
-struct Wide {
-    re: [f32; ALL],
-    im: [f32; ALL],
-}
-
-impl Wide {
-    const ZERO: Self = Self {
-        re: [0.; ALL],
-        im: [0.; ALL],
-    };
-}
+use wmedia_dsp::{
+    audio,
+    he_aac::{self as dsp, turn},
+};
+type Wide = dsp::Bands<ALL>;
 
 /// Bands that go through a chain of all-pass filters. The others only have a
 /// delay.
@@ -259,8 +251,8 @@ type Gains = [[f32; 4]; BINS];
 pub struct Stereo {
     // Slots of the lowest bands around the current one.
     lowest: Vec<[(f32, f32); SPLIT]>,
-    // Filters for the first band, as cosine and sine for each part.
-    split: [[(f32, f32); 2 * REACH + 1]; 8],
+    // Store the eight filters side by side for each tap.
+    split: [dsp::Bands<8>; 2 * REACH + 1],
     bins: [usize; ALL],
     // Two slots, which are turned by `phases`.
     first: [Wide; 2],
@@ -318,11 +310,14 @@ impl Stereo {
         };
         Self {
             lowest: vec![[(0., 0.); SPLIT]; 2 * REACH + SLOTS],
-            split: std::array::from_fn(|q| {
-                std::array::from_fn(|n| {
+            split: std::array::from_fn(|n| {
+                let mut tap = dsp::Bands::ZERO;
+                for q in 0..8 {
                     let angle = PI / 4. * (q as f32 + 0.5) * (REACH as f32 - n as f32);
-                    (FIRST[n] * angle.cos(), FIRST[n] * angle.sin())
-                })
+                    tap.re[q] = FIRST[n] * angle.cos();
+                    tap.im[q] = FIRST[n] * angle.sin();
+                }
+                tap
             }),
             bins: std::array::from_fn(|b| match b {
                 ..PARTS => PART_BINS[b],
@@ -377,21 +372,9 @@ impl Stereo {
                 let mono = self.split(l, &left[l]);
                 let other = self.decorrelate(&mono);
                 for (now, step) in now.iter_mut().zip(&step) {
-                    for (now, step) in now.iter_mut().zip(step) {
-                        *now += step;
-                    }
+                    audio::mix(now, step, 1.);
                 }
-                let mix = |a: &[f32; ALL], b: &[f32; ALL]| {
-                    let mut sum = [0f32; ALL];
-                    for k in 0..ALL {
-                        sum[k] = a[k] * mono.re[k] + b[k] * other.re[k];
-                    }
-                    let mut im = [0f32; ALL];
-                    for k in 0..ALL {
-                        im[k] = a[k] * mono.im[k] + b[k] * other.im[k];
-                    }
-                    Wide { re: sum, im }
-                };
+                let mix = |a, b| dsp::mix_bands(a, b, &mono, &other);
                 join(&mix(&now[0], &now[1]), &mut left[l]);
                 join(&mix(&now[2], &now[3]), &mut right[l]);
             }
@@ -411,14 +394,7 @@ impl Stereo {
     fn split(&self, l: usize, slot: &Slot) -> Wide {
         let mut wide = Wide::ZERO;
         let around = &self.lowest[l..=l + 2 * REACH];
-        let mut parts = [(0f32, 0f32); 8];
-        for (part, filter) in parts.iter_mut().zip(&self.split) {
-            for (slot, (c, s)) in around.iter().zip(filter) {
-                let (re, im) = slot[0];
-                part.0 += re * c - im * s;
-                part.1 += im * c + re * s;
-            }
-        }
+        let parts = dsp::split_lowest(around, &self.split);
         // Two pairs of parts are used together.
         const ORDER: [&[usize]; 6] = [&[6], &[7], &[0], &[1], &[2, 5], &[3, 4]];
         for (b, sources) in ORDER.iter().enumerate() {
@@ -470,13 +446,8 @@ impl Stereo {
         for link in &mut self.links {
             let slot = &mut link.line[link.at];
             let (mut new_re, mut new_im) = turn(slot, &link.phases);
-            for b in 0..FILTERED {
-                let g = link.strength[b];
-                new_re[b] -= g * re[b];
-                new_im[b] -= g * im[b];
-                slot.re[b] = re[b] + g * new_re[b];
-                slot.im[b] = im[b] + g * new_im[b];
-            }
+            dsp::all_pass(&mut slot.re, &mut new_re, &re, &link.strength);
+            dsp::all_pass(&mut slot.im, &mut new_im, &im, &link.strength);
             (re, im) = (new_re, new_im);
             link.at = (link.at + 1) % link.line.len();
         }
@@ -484,41 +455,16 @@ impl Stereo {
         out.im[..FILTERED].copy_from_slice(&im);
         self.slot = (self.slot + 1) % (2 * LONG_DELAY);
 
-        let ratios = self.after_attacks(mono);
-        for (b, &bin) in self.bins.iter().enumerate() {
-            out.re[b] *= ratios[bin];
-            out.im[b] *= ratios[bin];
-        }
+        dsp::attenuate(
+            mono,
+            &mut out,
+            &self.bins,
+            &mut self.peaks,
+            &mut self.drops,
+            &mut self.energies,
+        );
         out
     }
-
-    /// Gains that keep echoes of attacks down.
-    fn after_attacks(&mut self, mono: &Wide) -> [f32; BINS] {
-        const DECAY: f32 = 0.765_928_3;
-        const SMOOTH: f32 = 0.25;
-        let mut powers = [0f32; BINS];
-        for (b, &bin) in self.bins.iter().enumerate() {
-            powers[bin] += mono.re[b] * mono.re[b] + mono.im[b] * mono.im[b];
-        }
-        std::array::from_fn(|bin| {
-            let power = powers[bin];
-            let peak = (self.peaks[bin] * DECAY).max(power);
-            self.peaks[bin] = peak;
-            self.drops[bin] += SMOOTH * (peak - power - self.drops[bin]);
-            self.energies[bin] += SMOOTH * (power - self.energies[bin]);
-            let (drop, energy) = (1.5 * self.drops[bin], self.energies[bin]);
-            if drop <= energy { 1. } else { energy / drop }
-        })
-    }
-}
-
-fn turn(slot: &Wide, (cos, sin): &Phases) -> ([f32; FILTERED], [f32; FILTERED]) {
-    let (mut re, mut im) = ([0f32; FILTERED], [0f32; FILTERED]);
-    for b in 0..FILTERED {
-        re[b] = slot.re[b] * cos[b] - slot.im[b] * sin[b];
-        im[b] = slot.re[b] * sin[b] + slot.im[b] * cos[b];
-    }
-    (re, im)
 }
 
 /// Put the parts of the lowest bands together again.

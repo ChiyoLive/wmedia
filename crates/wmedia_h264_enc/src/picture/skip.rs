@@ -406,7 +406,7 @@ fn stationary_probe_checks_discard_price_and_both_chroma_planes() {
         width: 32.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
-    for dsp in [DspFns::scalar(), DspFns::detect()] {
+    for dsp in [DspFns::portable(), DspFns::detect()] {
         let mut current = Picture::new(size, dsp);
         let mut reference = Picture::new(size, dsp);
         reference.y.pixels.fill(100);
@@ -479,7 +479,7 @@ fn moving_skip_checks_local_bias_drift_and_both_chroma_planes() {
         width: 48.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut current = Picture::new(size, dsp);
     let mut reference = Picture::new(size, dsp);
     reference.y.pixels.fill(128);
@@ -538,7 +538,7 @@ fn discount_tightens_skip_except_for_coarse_retries() {
         width: 16.try_into().unwrap(),
         height: 16.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut current = Picture::new(size, dsp);
     let reference = Picture::new(size, dsp);
     let planes = [Plane {
@@ -558,7 +558,7 @@ fn skip_requires_both_chroma_planes_and_copies_reference() {
         width: 16.try_into().unwrap(),
         height: 16.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut decoded = Picture::new(size, dsp);
     let mut reference = Picture::new(size, dsp);
     reference.y.pixels.fill(100);
@@ -589,7 +589,7 @@ fn a_repeat_does_not_expand_the_allowance_for_a_moving_skip() {
         width: 64.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut current = Picture::new(size, dsp);
     let mut reference = Picture::new(size, dsp);
     current.high = true;
@@ -629,7 +629,7 @@ fn quiet_band_still_checks_local_motion_and_chroma() {
         width: 64.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut current = Picture::new(size, dsp);
     current.independent = true;
     let mut reference = Picture::new(size, dsp);
@@ -699,7 +699,7 @@ fn cropped_skip_checks_last_visible_chroma_and_copies_padding() {
         width: 18.try_into().unwrap(),
         height: 18.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut picture = Picture::new(size, dsp);
     let mut reference = Picture::new(size, dsp);
     reference.y.pixels.fill(90);
@@ -760,7 +760,7 @@ fn coarse_quantization_does_not_hide_motion_in_high_profile() {
         width: 16.try_into().unwrap(),
         height: 16.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let reference = Picture::new(size, dsp);
     let mut picture = Picture::new(size, dsp);
     picture.high = true;
@@ -790,7 +790,7 @@ fn high_quiet_probe_requires_stationary_frame_and_sparse_changes() {
         width: 64.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut current = Picture::new(size, dsp);
     current.independent = true;
     current.high = true;

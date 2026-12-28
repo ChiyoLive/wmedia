@@ -739,6 +739,7 @@ dependencies = [
  "wmedia_aac",
  "wmedia_audio",
  "wmedia_core",
+ "wmedia_dsp",
  "wmedia_format",
  "wmedia_opus",
  "wmedia_vorbis",
@@ -886,6 +887,7 @@ dependencies = [
 name = "wmedia_scale"
 version = "0.1.0"
 dependencies = [
+ "fearless_simd",
  "wmedia_core",
  "wmedia_dsp",
 ]

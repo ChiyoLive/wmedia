@@ -1,4 +1,4 @@
-"""Measure CPU conversion against scalar kernels or a pinned native libyuv."""
+"""Measure CPU conversion against the portable SIMD base or a pinned native libyuv."""
 import argparse
 import re
 import tomllib
@@ -23,6 +23,18 @@ UNITS = dict(fps="1/s", setup_us="us", setup_allocations="count", workspace="byt
              changed="bytes", mae="codes")
 ERRORS = {"changed", "max_error", "mae"}
 TIMING = {"fps", "frame_us"}
+SCALAR = "scale/v1/generated-1080p"
+PORTABLE = "scale/v3/portable/generated-1080p"
+
+
+def reference_of(protocol):
+    if protocol == SCALAR:
+        return "scalar"
+    if protocol == PORTABLE:
+        return "portable"
+    if re.fullmatch(r"scale/v[23]/libyuv@[0-9a-f]{64}(/candidates/[^/]+)?", protocol):
+        return "libyuv"
+    raise ValueError("unknown scale protocol")
 
 
 def expected(case, backend):
@@ -43,8 +55,8 @@ def trial(binary, case, frames, backend, native, *, patch=False):
     if (values.keys() != expected(case, backend) or any(not isfinite(v) or v < 0 for v in values.values())
             or min(values[k] for k in TIMING) <= 0 or values["max_error"] > 255):
         raise ValueError(f"invalid CPU scale measurements: {result}")
-    if backend in ("wmedia", "scalar") and (values["allocations"] or values["changed"]):
-        raise ValueError("wmedia allocation or scalar mismatch")
+    if backend in ("wmedia", "portable") and (values["allocations"] or values["changed"]):
+        raise ValueError("wmedia allocation or portable mismatch")
     if case not in CANDIDATES and values["changed"]:
         raise ValueError("layout mismatch")
     if case == "rgba-i420" and values["max_error"] > 1:
@@ -67,10 +79,8 @@ class ScaleRecords(records.Records):
         for key, sides in groups.items():
             point = self.names((*key, ""))
             case, protocol = point["case"], point["protocol"]
-            legacy = protocol == "scale/v1/generated-1080p"
-            if not legacy and not re.fullmatch(r"scale/v2/libyuv@[0-9a-f]{64}(/candidates/[^/]+)?", protocol):
-                raise ValueError("unknown scale protocol")
-            reference = "scalar" if legacy else "libyuv"
+            reference = reference_of(protocol)
+            legacy = reference == "scalar"
             names = ["wmedia"]
             if "/candidates/" in protocol and case in CANDIDATES:
                 names.append(CANDIDATES[case])
@@ -101,7 +111,7 @@ def table(rows):
              "setup_us setup_allocations layout_width speed"]
     for key, (values, control) in RECORDS.points(rows).items():
         point = RECORDS.names(key)
-        ref = "scalar" if point["protocol"].startswith("scale/v1/") else "libyuv"
+        ref = reference_of(point["protocol"])
         for name, sample in [(point["backend"], values), (ref, control)]:
             if name == ref and point["backend"] != "wmedia":
                 continue
@@ -117,7 +127,9 @@ def table(rows):
 def measure(args):
     if args.frames <= 0:
         raise ValueError("--frames must be positive")
-    if args.reference == "scalar" and (args.candidates or args.require_target):
+    if args.reference == "scalar" and args.action != "report":
+        raise ValueError("scalar is for historical reports only. Use --reference portable")
+    if args.reference != "libyuv" and (args.candidates or args.require_target):
         raise ValueError("--candidates and --require-target need --reference libyuv")
     if args.csv and (args.action != "speed" or args.csv.exists() or args.csv.resolve() == args.results.resolve()):
         raise ValueError("use a new --csv path separate from history for speed")
@@ -127,7 +139,7 @@ def measure(args):
         def wanted(row):
             protocol = row["protocol"]
             return ((not args.input or row["case"] in args.input)
-                    and (protocol.startswith("scale/v1/") == (args.reference == "scalar"))
+                    and reference_of(protocol) == args.reference
                     and ("/candidates/" in protocol) == args.candidates)
         return RECORDS.report(args.results, args.machine, wanted, table,
                               lambda r: f"{r['case']} {r['backend']}",
@@ -135,19 +147,19 @@ def measure(args):
     if args.candidates and args.action == "speed" and args.rounds % 3:
         raise ValueError("use complete three-way rotations")
     native = None
-    protocol = "scale/v1/generated-1080p"
+    protocol = PORTABLE
     version = records.versions(args, ffmpeg=False) if args.action == "speed" else {}
     if args.reference == "libyuv":
         native, identity, _ = references.resolve("libyuv")
         version["libyuv"] = references.PINS["libyuv"].version
-        protocol = f"scale/v2/libyuv@{identity}"
+        protocol = f"scale/v3/libyuv@{identity}"
         if args.candidates:
             deps = tomllib.loads((records.BENCH / "Cargo.toml").read_text())["dependencies"]
             yuv, pic = (deps[k]["version"].removeprefix("=") for k in ("yuv", "pic-scale"))
             protocol += f"/candidates/yuv-{yuv}+pic-scale-{pic}"
             version.update({"yuv": yuv, "pic-scale": pic, "pic-scale+yuv": f"{pic}+{yuv}"})
     elif version:
-        version["scalar"] = version["wmedia"]
+        version["portable"] = version["wmedia"]
     mismatches = 0
     if args.candidates and "rgba-i420" in args.input:
         mismatches = int(process.values(records.output(args.bin, "probe-stride"))["stride_mismatches"])
@@ -163,7 +175,8 @@ def measure(args):
         if args.action == "check":
             for name in names:
                 v = trial(args.bin, case, 1, name, native)
-                print(case, name, "vs scalar", {k: v[k] for k in sorted(ERRORS | {"allocations"}) if k in v})
+                control = "wmedia" if name == "portable" else "portable"
+                print(case, name, "vs", control, {k: v[k] for k in sorted(ERRORS | {"allocations"}) if k in v})
             continue
         sides = {name: partial(trial, args.bin, case, args.frames, name, native) for name in names}
         results = cpu_load.alone(cpu_load.host(), partial(dual.trials, sides, args.rounds))
@@ -191,7 +204,8 @@ def main(argv, prog, _):
     driver.options(parser)
     parser.set_defaults(bin=process.binary("examples/scale_cpu"))
     parser.add_argument("--frames", type=int, default=30, help="frames per timed round")
-    parser.add_argument("--reference", choices=("scalar", "libyuv"), default="scalar")
+    parser.add_argument("--reference", choices=("portable", "libyuv", "scalar"), default="portable",
+                        help="scalar is only available for historical reports")
     parser.add_argument("--candidates", action="store_true", help="include experimental Rust backends")
     parser.add_argument("--require-target", action="store_true", help="reject incompatible cases and require 90%% speed")
     parser.add_argument("--csv", type=Path, help="write a new local speed CSV")

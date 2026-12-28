@@ -1,6 +1,7 @@
 //! Bounded display-order analysis shared by streaming and recording.
 use super::{Analysis, Error, Frame, H264Encoder, Output, Packet, Slice, Video, Yuv420p};
 use std::collections::VecDeque;
+use wmedia_dsp::h264::{histogram_sad, packed_sad, preview_moments};
 mod repeats;
 mod temporal;
 pub(crate) use temporal::Adjusted;
@@ -97,6 +98,7 @@ struct Preview {
 // Centered sums scaled by the number of samples. The products of
 // variances can exceed i64 even on the small preview grid.
 struct Moments {
+    bias: u32,
     first: i64,
     second: i64,
     covariance: i64,
@@ -146,12 +148,7 @@ impl Preview {
     }
 
     fn distance(&self, other: &Self) -> u32 {
-        self.luma
-            .iter()
-            .zip(&other.luma)
-            .map(|(a, b)| u32::from(a.abs_diff(*b)))
-            .sum::<u32>()
-            / (W * H) as u32
+        packed_sad(&self.luma, &other.luma) / (W * H) as u32
     }
 
     fn moving_between(&self, past: &Self, next: &Self, floor: u32, recording: bool) -> bool {
@@ -200,27 +197,14 @@ impl Preview {
     }
 
     fn cut(&self, other: &Self) -> bool {
-        let change: usize = self
-            .hist
-            .iter()
-            .zip(&other.hist)
-            .map(|(a, b)| usize::from(a.abs_diff(*b)))
-            .sum();
-        change > W * H && self.distance(other) > 32
+        histogram_sad(&self.hist, &other.hist) > (W * H) as u32 && self.distance(other) > 32
     }
 
     fn moments(&self, next: &Self) -> Moments {
-        let (mut a, mut b, mut aa, mut bb, mut ab) = (0i64, 0i64, 0i64, 0i64, 0i64);
-        for (&x, &y) in self.luma.iter().zip(&next.luma) {
-            let (x, y) = (i64::from(x), i64::from(y));
-            a += x;
-            b += y;
-            aa += x * x;
-            bb += y * y;
-            ab += x * y;
-        }
+        let [a, b, aa, bb, ab] = preview_moments(&self.luma, &next.luma);
         let n = (W * H) as i64;
         Moments {
+            bias: a.abs_diff(b) as u32,
             first: n * aa - a * a,
             second: n * bb - b * b,
             covariance: n * ab - a * b,
@@ -265,9 +249,10 @@ impl Preview {
         // uncorrelated on both grids. A dim, moving subject can be less
         // predictable on the first step into the new shot. Only relax
         // that test after a steady shot and a distinct local peak.
+        let transition = self.moments(current);
         let disconnected = sources.is_some()
             && prior.is_some_and(|p| {
-                if self.moments(current).correlated(1, 25) {
+                if transition.correlated(1, 25) {
                     return false;
                 }
                 let after = current.moments(next);
@@ -286,13 +271,7 @@ impl Preview {
         }
         // Discount global exposure steps. A flash returning to the old
         // scene fails the successor test, its return fails the prior test.
-        let bias: i32 = self
-            .luma
-            .iter()
-            .zip(&current.luma)
-            .map(|(&a, &b)| i32::from(a) - i32::from(b))
-            .sum();
-        if !disconnected && bias.unsigned_abs() * 2 > jump * (W * H) as u32 {
+        if !disconnected && transition.bias * 2 > jump * (W * H) as u32 {
             return false;
         }
         // Reject abrupt pans when a small translation explains most of
@@ -303,9 +282,7 @@ impl Preview {
                 for y in 0..H - 4 {
                     let a = (y + 2) * W + 2;
                     let b = (y + dy) * W + dx;
-                    for x in 0..W - 4 {
-                        error += u32::from(self.luma[a + x].abs_diff(current.luma[b + x]));
-                    }
+                    error += packed_sad(&self.luma[a..][..W - 4], &current.luma[b..][..W - 4]);
                 }
                 if 2 * error < jump * ((W - 4) * (H - 4)) as u32 {
                     return false;
@@ -325,7 +302,7 @@ impl Preview {
             // allow a little common structure on both sampling grids.
             return isolated
                 && !cross.correlated(1, 9)
-                && !self.moments(current).correlated(1, 9)
+                && !transition.correlated(1, 9)
                 && prior.is_some_and(|p| p.moments(self).correlated(3, 4))
                 && current.moments(next).correlated(3, 4);
         }

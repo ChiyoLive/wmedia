@@ -1322,7 +1322,7 @@ fn projected_motion(
     verify_axes(integer, predictor, limit, shortlist, cost, gradient)
 }
 
-/// The native kernel and the staggered scalar fallback cover exactly
+/// The native kernel and the staggered portable fallback cover exactly
 /// the same thirteen locations. Positions here are full luma pixels.
 pub(super) fn project(
     reference: &Component,
@@ -1637,7 +1637,7 @@ fn coherent_motion_requires_neighbours_and_a_full_match_within_budget() {
         height: 48.try_into().unwrap(),
     };
     for dsp in [
-        wmedia_dsp::h264::DspFns::scalar(),
+        wmedia_dsp::h264::DspFns::portable(),
         wmedia_dsp::h264::DspFns::detect(),
     ] {
         let mut reference = Picture::new(size, dsp);
@@ -1715,7 +1715,7 @@ fn rejected_coarse_diamonds_still_allow_a_one_pixel_move() {
         data: &pixels,
         stride: 64,
     };
-    for dsp in [DspFns::scalar(), DspFns::detect()] {
+    for dsp in [DspFns::portable(), DspFns::detect()] {
         let mut reference = Picture::new(size, dsp);
         let mut current = Picture::new(size, dsp);
         for (i, v) in reference.y.pixels.iter_mut().enumerate() {
@@ -1732,7 +1732,7 @@ fn rejected_coarse_diamonds_still_allow_a_one_pixel_move() {
 }
 
 #[test]
-fn batch_search_matches_scalar_with_aliasing_seeds_and_signed_penalties() {
+fn batch_search_matches_portable_with_aliasing_seeds_and_signed_penalties() {
     use wmedia_dsp::h264::DspFns;
     let size = wmedia_core::Video {
         width: 96.try_into().unwrap(),
@@ -1743,8 +1743,8 @@ fn batch_search_matches_scalar_with_aliasing_seeds_and_signed_penalties() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (seed >> 24) as u8
     };
-    let mut reference = Picture::new(size, DspFns::scalar());
-    let mut current = Picture::new(size, DspFns::scalar());
+    let mut reference = Picture::new(size, DspFns::portable());
+    let mut current = Picture::new(size, DspFns::portable());
     reference.high = true;
     current.high = true;
     for v in reference.y.pixels.iter_mut() {
@@ -1774,7 +1774,7 @@ fn batch_search_matches_scalar_with_aliasing_seeds_and_signed_penalties() {
         for projected in [false, true] {
             current.search_policy.projected_refinement = projected;
             for pos in [[32, 32], [0, 0], [80, 64]] {
-                let [a, b] = [DspFns::scalar(), DspFns::detect()].map(|dsp| {
+                let [a, b] = [DspFns::portable(), DspFns::detect()].map(|dsp| {
                     current.y.dsp = dsp;
                     reference.y.dsp = dsp;
                     current.local_hints.fill(None);
@@ -1798,7 +1798,7 @@ fn fractional_trial_matches_uncached_search_and_prediction() {
         width: 62.try_into().unwrap(),
         height: 58.try_into().unwrap(),
     };
-    for dsp in [DspFns::scalar(), DspFns::detect()] {
+    for dsp in [DspFns::portable(), DspFns::detect()] {
         let mut reference = Picture::new(size, dsp);
         let mut current = Picture::new(size, dsp);
         let mut seed = 37u32;
@@ -1861,8 +1861,8 @@ fn shared_hint_recovers_long_pan_without_widening_local_probes() {
         width: 256.try_into().unwrap(),
         height: 128.try_into().unwrap(),
     };
-    let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
-    let mut current = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
+    let mut current = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
     let mut seed = 7u32;
     for v in reference.y.pixels.iter_mut() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1893,7 +1893,7 @@ fn only_recording_and_immediate_high_accept_long_horizontal_candidates() {
         width: 512.try_into().unwrap(),
         height: 64.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut reference = Picture::new(size, dsp);
     let mut current = Picture::new(size, dsp);
     reference.high = true;
@@ -1944,7 +1944,7 @@ fn axis_search_keeps_quiet_cutoff_and_first_exact_tie() {
         width: 96.try_into().unwrap(),
         height: 96.try_into().unwrap(),
     };
-    let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
     let mut pixels = [0; 100 * 96];
     // Every axial neighbour is an exact match. Also cover a stationary
     // left half where moving the samples ahead changes the scan order.
@@ -1963,7 +1963,7 @@ fn axis_search_keeps_quiet_cutoff_and_first_exact_tie() {
             stride: 100,
         };
         for dsp in [
-            wmedia_dsp::h264::DspFns::scalar(),
+            wmedia_dsp::h264::DspFns::portable(),
             wmedia_dsp::h264::DspFns::detect(),
         ] {
             reference.y.dsp = dsp;
@@ -1981,13 +1981,13 @@ fn diagonal_strip_hint_needs_a_match_beyond_the_nominating_tile() {
         width: 128.try_into().unwrap(),
         height: 96.try_into().unwrap(),
     };
-    let mut reference = Picture::new(size, DspFns::scalar());
+    let mut reference = Picture::new(size, DspFns::portable());
     let mut seed = 17u32;
     for p in reference.y.pixels.iter_mut() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         *p = (seed >> 24) as u8;
     }
-    for dsp in [DspFns::scalar(), DspFns::detect()] {
+    for dsp in [DspFns::portable(), DspFns::detect()] {
         reference.y.dsp = dsp;
         let r = &reference.y;
         for (left, width) in [(8, 96), (75, 48)] {
@@ -2024,7 +2024,7 @@ fn local_shift_clips_at_visible_edges_with_padded_input() {
         width: 64.try_into().unwrap(),
         height: 64.try_into().unwrap(),
     };
-    let mut reference = Picture::new(size, DspFns::scalar());
+    let mut reference = Picture::new(size, DspFns::portable());
     let mut seed = 97u32;
     for v in reference.y.pixels.iter_mut() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -2047,7 +2047,7 @@ fn local_shift_clips_at_visible_edges_with_padded_input() {
             data: &data,
             stride: 67,
         };
-        for dsp in [DspFns::scalar(), DspFns::detect()] {
+        for dsp in [DspFns::portable(), DspFns::detect()] {
             reference.y.dsp = dsp;
             assert_eq!(
                 reference.y.local_shift(plane, x, y),
@@ -2064,7 +2064,7 @@ fn axis_search_preserves_direction_across_batch_edges_and_short_tails() {
         width: 160.try_into().unwrap(),
         height: 128.try_into().unwrap(),
     };
-    let mut reference = Picture::new(size, DspFns::scalar());
+    let mut reference = Picture::new(size, DspFns::portable());
     let mut seed = 17u32;
     for v in reference.y.pixels.iter_mut() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -2084,7 +2084,7 @@ fn axis_search_preserves_direction_across_batch_edges_and_short_tails() {
                 data: pixels.as_flattened(),
                 stride: 163,
             };
-            for dsp in [DspFns::scalar(), DspFns::detect()] {
+            for dsp in [DspFns::portable(), DspFns::detect()] {
                 reference.y.dsp = dsp;
                 assert_eq!(
                     reference.y.axis_shift(plane, 13, 128, range, false),
@@ -2101,7 +2101,7 @@ fn motion_crosses_slice_edges_but_reconstruction_keeps_local_rows() {
         width: 16.try_into().unwrap(),
         height: 16.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut top = Picture::band(size, dsp, [0, 16]);
     let mut center = Picture::band(size, dsp, [16, 16]);
     let mut bottom = Picture::band(size, dsp, [16, 0]);
@@ -2145,7 +2145,7 @@ fn independent_search_tries_both_touching_vectors_when_the_median_is_zero() {
         width: 96.try_into().unwrap(),
         height: 48.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut reference = Picture::new(size, dsp);
     let mut current = Picture::new(size, dsp);
     current.independent = true;
@@ -2188,7 +2188,7 @@ fn motion_boundary_can_recover_a_non_median_translation() {
         width: 96.try_into().unwrap(),
         height: 48.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let mut reference = Picture::new(size, dsp);
     let mut current = Picture::new(size, dsp);
     reference.high = true;
@@ -2235,7 +2235,7 @@ fn matching_reference_overrides_the_median_and_skip_uses_index_zero() {
         width: 48.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
-    let mut pic = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let mut pic = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
     pic.motion[3] = Some([Mv::default(); 4]);
     pic.motion[1] = Some([Mv(8, 4); 4]);
     pic.motion[2] = Some([Mv(8, 4); 4]);
@@ -2257,7 +2257,7 @@ fn zero_motion_penalty_is_signed_and_scaled_with_sampling() {
 
 #[test]
 fn scroll_relinks_multiple_filtered_bands_without_displacing_chroma() {
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let size = wmedia_core::Video {
         width: 34.try_into().unwrap(),
         height: 32.try_into().unwrap(),
@@ -2312,7 +2312,7 @@ fn scroll_relinks_multiple_filtered_bands_without_displacing_chroma() {
 
 #[test]
 fn scroll_hint_crosses_both_slice_boundaries_with_odd_distance_and_stride() {
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let size = wmedia_core::Video {
         width: 128.try_into().unwrap(),
         height: 128.try_into().unwrap(),
@@ -2416,7 +2416,7 @@ fn quiet_search_requires_exact_matches_and_remains_local() {
         width: 64.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
-    let dsp = wmedia_dsp::h264::DspFns::scalar();
+    let dsp = wmedia_dsp::h264::DspFns::portable();
     let reference = Picture::new(size, dsp);
     let mut current = Picture::new(size, dsp);
     current.independent = true;

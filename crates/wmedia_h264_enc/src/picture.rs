@@ -2552,7 +2552,7 @@ fn directional_chroma_uses_only_available_outer_edges() {
         width: 32.try_into().unwrap(),
         height: 32.try_into().unwrap(),
     };
-    let mut picture = Picture::new(size, DspFns::scalar());
+    let mut picture = Picture::new(size, DspFns::portable());
     let mut pixels = [0; 16 * 16];
     let edges: [u8; 8] = [0, 255, 0, 255, 0, 255, 0, 255];
     for (i, v) in edges.into_iter().enumerate() {
@@ -2579,7 +2579,7 @@ fn chroma_costs_cover_all_neighbour_combinations_and_cropped_edges() {
         width: 30.try_into().unwrap(),
         height: 26.try_into().unwrap(),
     };
-    let mut picture = Picture::new(size, DspFns::scalar());
+    let mut picture = Picture::new(size, DspFns::portable());
     let c = &mut picture.uv[0];
     let left = [0, 8, 16, 8, 64, 96, 128, 96];
     let top = [4, 16, 24, 36, 16, 24, 32, 72];
@@ -2639,7 +2639,8 @@ fn intra_predictors_follow_available_edges_and_signal_the_mode() {
         let price = trellis::Price::new(&state, qp, 16);
         let q = Quant::new(qp);
         for [x, y] in [[0, 0], [0, 4], [4, 0], [4, 4], [12, 12]] {
-            let mut plane = Component::new(14, 14, 16, wmedia_dsp::h264::DspFns::scalar(), [0, 0]);
+            let mut plane =
+                Component::new(14, 14, 16, wmedia_dsp::h264::DspFns::portable(), [0, 0]);
             let top = [0, 255, 0, 255];
             let left = [255, 0, 255, 0];
             if y > 0 {
@@ -2677,7 +2678,7 @@ fn intra_prediction_breaks_duplicate_ties_and_remaps_directions() {
     let state = cabac::State::new(27, false);
     let price = trellis::Price::new(&state, 27, 16);
     let q = Quant::new(27);
-    let mut plane = Component::new(16, 16, 16, wmedia_dsp::h264::DspFns::scalar(), [0, 0]);
+    let mut plane = Component::new(16, 16, 16, wmedia_dsp::h264::DspFns::portable(), [0, 0]);
     plane.pixels.fill(116);
     plane.modes[4] = 0;
     plane.modes[1] = 1;

@@ -1,6 +1,6 @@
 # wmedia_vpx_dec
 
-Pure Rust decoders for VP8 and VP9 with 4:2:0 chroma. VP8 has 8 bits per sample, VP9 8 or 10. A second stream can add [transparency](#transparency), as in WebM. Prediction, transforms and the loop filter have [vector kernels](../wmedia_dsp/README.md#vp8-and-vp9) for AVX2, NEON and the simd128 of WebAssembly, and portable implementations for everything else. With 10 bits they are compiled for these instruction sets, but not written for them.
+Pure Rust decoders for VP8 and VP9 with 4:2:0 chroma. VP8 has 8 bits per sample, VP9 8 or 10. A second stream can add [transparency](#transparency), as in WebM. Prediction, inverse transforms and the loop filter use [portable vector kernels](../wmedia_dsp/README.md#vp8-and-vp9) for both bit depths. The decoder selects the existing AVX2, NEON or WebAssembly simd128 overrides when available. Operations such as 10-bit VP9 reconstruction use the shared `fearless_simd` base.
 
 The features `vp8_dec` and `vp9_dec` compile one decoder each. Neither is on by default.
 

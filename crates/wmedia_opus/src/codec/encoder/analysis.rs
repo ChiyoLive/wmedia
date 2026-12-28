@@ -11,6 +11,7 @@
 )]
 
 use std::f64::consts::PI;
+use wmedia_dsp::opus::{self as dsp, AnalysisDct};
 
 use super::mlp::MAX_NEURONS;
 use super::mlp_data::{LAYER0, LAYER1, LAYER2};
@@ -469,12 +470,7 @@ impl Tonality {
         let is_silence = is_silence(&self.inmem, lsb_depth);
 
         let mut fft_in = [Cpx::default(); N];
-        for (i, &w) in ANALYSIS_WINDOW.iter().enumerate() {
-            fft_in[i].r = w * self.inmem[i];
-            fft_in[i].i = w * self.inmem[N2 + i];
-            fft_in[N - i - 1].r = w * self.inmem[N - i - 1];
-            fft_in[N - i - 1].i = w * self.inmem[N + N2 - i - 1];
-        }
+        dsp::analysis_window(&mut fft_in, &self.inmem, &ANALYSIS_WINDOW);
         self.inmem.copy_within(ANALYSIS_BUF_SIZE - 240.., 0);
         let remaining = len - fill as i32;
         self.hp_ener_accum = downmix_and_resample(
@@ -789,20 +785,8 @@ impl Tonality {
             self.low_e_count += alpha_e;
         }
 
-        let mut bfcc = [0.0f32; 8];
-        let mut mid_e = [0.0f32; 8];
-        for (i, row) in DCT_TABLE.as_chunks::<16>().0.iter().enumerate() {
-            let mut sum = 0.0f32;
-            for (&d, &l) in row.iter().zip(&log_e) {
-                sum += d * l;
-            }
-            bfcc[i] = sum;
-            let mut sum = 0.0f32;
-            for ((&d, &h), &l) in row.iter().zip(&self.high_e).zip(&self.low_e) {
-                sum += d * 0.5 * (h + l);
-            }
-            mid_e[i] = sum;
-        }
+        static DCT: AnalysisDct = AnalysisDct::new(&DCT_TABLE);
+        let (bfcc, mid_e) = DCT.project(&log_e, &self.high_e, &self.low_e);
 
         frame_stationarity /= NB_TBANDS as f32;
         relative_e /= NB_TBANDS as f32;
@@ -914,13 +898,7 @@ fn fast_atan2f(y: f32, x: f32) -> f32 {
 /// libopus's float `is_digital_silence` on the analysis buffer, which holds samples scaled
 /// by 32768, against a threshold for unscaled ones as C has it.
 fn is_silence(pcm: &[f32], lsb_depth: i32) -> bool {
-    let mut max_val = 0.0f32;
-    let mut min_val = 0.0f32;
-    for &x in pcm {
-        max_val = max(max_val, x);
-        min_val = min(min_val, x);
-    }
-    max(max_val, -min_val) <= 1.0 / (1i32 << lsb_depth) as f32
+    dsp::max_abs(pcm) <= 1.0 / (1i32 << lsb_depth) as f32
 }
 
 /// The interleaved input and the channels to mix down from it.
@@ -934,29 +912,19 @@ struct Downmix<'a> {
 impl Downmix<'_> {
     /// libopus's `downmix_float`: `y.len()` samples from `offset`, at CELT's signal scale.
     fn mix(&self, y: &mut [f32], offset: usize) {
-        let channels = self.channels;
-        let sample = |j: usize, c: usize| self.pcm[(j + offset) * channels + c] * CELT_SIG_SCALE;
-        for (j, y) in y.iter_mut().enumerate() {
-            *y = sample(j, self.c1 as usize);
-        }
-        if self.c2 > -1 {
-            for (j, y) in y.iter_mut().enumerate() {
-                *y += sample(j, self.c2 as usize);
-            }
-        } else if self.c2 == -2 {
-            for c in 1..channels {
-                for (j, y) in y.iter_mut().enumerate() {
-                    *y += sample(j, c);
-                }
-            }
-        }
-        // Cap the signal at +6 dBFS to keep the analysis out of trouble.
-        for y in y.iter_mut() {
-            *y = y.clamp(-65536.0, 65536.0);
-            if y.is_nan() {
-                *y = 0.0;
-            }
-        }
+        let extra = match self.c2 {
+            -2 => 1..self.channels,
+            i if i >= 0 => i as usize..i as usize + 1,
+            _ => 0..0,
+        };
+        dsp::analysis_mix(
+            y,
+            &self.pcm[offset * self.channels..],
+            self.channels,
+            self.c1 as usize,
+            extra,
+            CELT_SIG_SCALE,
+        );
     }
 }
 
@@ -1016,11 +984,6 @@ fn downmix_and_resample(
     let mut tmp = [0.0f32; MAX_DOWNMIX];
     let tmp = &mut tmp[..subframe];
     input.mix(tmp, offset as usize);
-    if (input.c2 == -2 && input.channels == 2) || input.c2 > -1 {
-        for t in tmp.iter_mut() {
-            *t *= 0.5;
-        }
-    }
     let mut ret = 0.0f32;
     match rate {
         48000 => ret = resample_down2_hp(s, &mut y[..subframe / 2], tmp),

@@ -26,7 +26,7 @@ fn limits() -> impl Strategy<Value = Limits> {
 
 fn same(before: &[u8], run: impl Fn(&Vp8Fns, &mut [u8])) -> Result<(), TestCaseError> {
     let [mut a, mut b] = [before.to_vec(), before.to_vec()];
-    run(Vp8Fns::scalar(), &mut a);
+    run(Vp8Fns::portable(), &mut a);
     run(Vp8Fns::detect(), &mut b);
     prop_assert_eq!(a, b);
     Ok(())
@@ -54,7 +54,7 @@ proptest! {
         same(&dst, |fns, dst| fns.add_pair(dst, STRIDE, &blocks))?;
         same(&dst, |fns, dst| fns.add(dst, STRIDE, blocks.first_chunk().unwrap()))?;
         let first = blocks.first_chunk().unwrap();
-        prop_assert_eq!(Vp8Fns::scalar().walsh(first), Vp8Fns::detect().walsh(first));
+        prop_assert_eq!(Vp8Fns::portable().walsh(first), Vp8Fns::detect().walsh(first));
     }
 
     #[test]

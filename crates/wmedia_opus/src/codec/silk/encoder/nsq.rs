@@ -879,9 +879,7 @@ fn scale_states(
     debug_assert!(inv_gain_q31 != 0);
 
     let inv_gain_q26 = rshift_round(inv_gain_q31, 5);
-    for (x_sc, &x) in scratch.x_sc_q10.iter_mut().zip(x16) {
-        *x_sc = smulww(x.into(), inv_gain_q26);
-    }
+    wmedia_dsp::opus::gain_from_short(&mut scratch.x_sc_q10, x16, inv_gain_q26);
 
     // The rewhitened LTP state is unscaled.
     if nsq.rewhite_flag {
@@ -889,9 +887,12 @@ fn scale_states(
             // Scale the LTP down to reduce the dependency between packets.
             inv_gain_q31 = smulwb(inv_gain_q31, params.ltp_scale_q14) << 2;
         }
-        for i in nsq.s_ltp_buf_idx - lag as usize - LTP_ORDER / 2..nsq.s_ltp_buf_idx {
-            scratch.s_ltp_q15[i] = smulwb(inv_gain_q31, scratch.s_ltp[i].into());
-        }
+        let range = nsq.s_ltp_buf_idx - lag as usize - LTP_ORDER / 2..nsq.s_ltp_buf_idx;
+        wmedia_dsp::opus::gain_from_short(
+            &mut scratch.s_ltp_q15[range.clone()],
+            &scratch.s_ltp[range],
+            inv_gain_q31,
+        );
     }
 
     if gain_q16 == nsq.prev_gain_q16 {
@@ -900,32 +901,29 @@ fn scale_states(
     let gain_adj_q16 = div32_varq(nsq.prev_gain_q16, gain_q16, 16);
 
     let buf_idx = nsq.s_ltp_shp_buf_idx;
-    for s in &mut nsq.s_ltp_shp_q14[buf_idx - config.ltp_mem_length..buf_idx] {
-        *s = smulww(gain_adj_q16, *s);
-    }
+    wmedia_dsp::opus::rescale(
+        &mut nsq.s_ltp_shp_q14[buf_idx - config.ltp_mem_length..buf_idx],
+        gain_adj_q16,
+    );
 
     // The delayed-decision paths still hold their newest LTP state.
     let pending = decisions
         .as_ref()
         .map_or(0, |decisions| decisions.decision_delay);
     if params.signal_type == SignalType::Voiced && !nsq.rewhite_flag {
-        for s in &mut scratch.s_ltp_q15
-            [nsq.s_ltp_buf_idx - lag as usize - LTP_ORDER / 2..nsq.s_ltp_buf_idx - pending]
-        {
-            *s = smulww(gain_adj_q16, *s);
-        }
+        wmedia_dsp::opus::rescale(
+            &mut scratch.s_ltp_q15
+                [nsq.s_ltp_buf_idx - lag as usize - LTP_ORDER / 2..nsq.s_ltp_buf_idx - pending],
+            gain_adj_q16,
+        );
     }
 
     match decisions {
         None => {
             nsq.s_lf_ar_shp_q14 = smulww(gain_adj_q16, nsq.s_lf_ar_shp_q14);
             nsq.s_diff_shp_q14 = smulww(gain_adj_q16, nsq.s_diff_shp_q14);
-            for s in nsq.s_lpc_q14[..LPC_BUF_LENGTH]
-                .iter_mut()
-                .chain(&mut nsq.s_ar2_q14)
-            {
-                *s = smulww(gain_adj_q16, *s);
-            }
+            wmedia_dsp::opus::rescale(&mut nsq.s_lpc_q14[..LPC_BUF_LENGTH], gain_adj_q16);
+            wmedia_dsp::opus::rescale(&mut nsq.s_ar2_q14, gain_adj_q16);
         }
         Some(decisions) => {
             let paths = &mut decisions.paths;
@@ -936,7 +934,7 @@ fn scale_states(
                 .chain(&mut paths.shape_q14)
                 .chain([&mut paths.lf_ar_q14, &mut paths.diff_q14]);
             for row in rows {
-                *row = row.map(|s| smulww(gain_adj_q16, s));
+                wmedia_dsp::opus::rescale(row, gain_adj_q16);
             }
         }
     }

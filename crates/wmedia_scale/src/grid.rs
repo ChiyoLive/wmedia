@@ -60,16 +60,10 @@ impl Grid {
         }
     }
 
-    #[inline]
-    pub(super) fn sample<const N: usize>(
-        &self,
-        x: usize,
-        y: usize,
-        get: impl Fn(usize, usize) -> [f32; N],
-    ) -> [f32; N] {
+    pub(super) fn view(&self) -> pixel::Grid<'_> {
         match self {
-            Self::Linear(h, v) => pixel::sample(h[x], v[y], get),
-            Self::Cubic(h, v) => pixel::cubic(h[x], v[y], get),
+            Self::Linear(x, y) => pixel::Grid::Linear(x, y),
+            Self::Cubic(x, y) => pixel::Grid::Cubic(x, y),
         }
     }
 }

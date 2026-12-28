@@ -50,7 +50,7 @@ fn same<S: Sample + PartialEq + Debug>(
     run: impl Fn(&Vp9Fns<S>, &mut [S]),
 ) -> Result<(), TestCaseError> {
     let [mut a, mut b] = [before.to_vec(), before.to_vec()];
-    run(Vp9Fns::scalar(), &mut a);
+    run(Vp9Fns::portable(), &mut a);
     run(S::kernels(), &mut b);
     prop_assert!(a == b);
     Ok(())
@@ -134,11 +134,11 @@ fn filter<S: Sample + PartialEq + Debug>(
 #[test]
 fn finds_the_vector_kernels() {
     #[cfg(target_arch = "aarch64")]
-    assert!(!std::ptr::eq(Vp9Fns::scalar(), u8::kernels()));
+    assert!(!std::ptr::eq(Vp9Fns::portable(), u8::kernels()));
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
-        assert!(!std::ptr::eq(Vp9Fns::scalar(), u8::kernels()));
-        assert!(!std::ptr::eq(Vp9Fns::scalar(), u16::kernels()));
+        assert!(!std::ptr::eq(Vp9Fns::portable(), u8::kernels()));
+        assert!(!std::ptr::eq(Vp9Fns::portable(), u16::kernels()));
     }
 }
 

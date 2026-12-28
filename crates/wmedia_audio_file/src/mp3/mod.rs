@@ -13,7 +13,7 @@ use wmedia_core::{Audio, Packet, PcmBlock};
 
 const BAD: Error = Error::Damaged("MPEG Layer III frame");
 const MAX_L3_FRAME_PAYLOAD_BYTES: usize = 2304;
-type Sample = f32;
+use wmedia_dsp::{audio, mp3};
 pub(super) struct Decoder {
     mdct_overlap: [[f32; 9 * 32]; 2],
     qmf_state: [f32; 15 * 2 * 32],
@@ -381,11 +381,7 @@ fn l3_huffman(
 }
 fn l3_midside_stereo(left_right: &mut [[f32; 576]; 2], ix: usize, n: usize) {
     let [left, right] = left_right;
-    for (l, r) in left[ix..ix + n].iter_mut().zip(&mut right[ix..ix + n]) {
-        let (a, b) = (*l, *r);
-        *l = a + b;
-        *r = a - b;
-    }
+    audio::mid_side(&mut left[ix..ix + n], &mut right[ix..ix + n], 1.);
 }
 
 fn l3_intensity_stereo_band(
@@ -396,11 +392,9 @@ fn l3_intensity_stereo_band(
     kr: f32,
 ) {
     let [left, right] = left_right;
-    for (l, r) in left[ix..ix + n].iter_mut().zip(&mut right[ix..ix + n]) {
-        let a = *l;
-        *l = a * kl;
-        *r = a * kr;
-    }
+    let left = &mut left[ix..ix + n];
+    audio::scale_to(&mut right[ix..ix + n], left, kr);
+    audio::scale(left, kl);
 }
 
 fn l3_stereo_top_band(right: &[f32; 576], sfb: &[u8], nbands: usize) -> [isize; 3] {
@@ -522,175 +516,6 @@ fn l3_reorder(grbuf: &mut [f32], scratch: &mut [f32], sfb: &[u8]) {
     grbuf[0..dst_ix].copy_from_slice(&scratch[0..dst_ix]);
 }
 
-fn l3_antialias(grbuf: &mut [f32; 576], nbands: usize) {
-    const G_AA: [[f32; 8]; 2] = [
-        [
-            0.85749293, 0.88174200, 0.94962865, 0.98331459, 0.99551782, 0.99916056, 0.99989920,
-            0.99999316,
-        ],
-        [
-            0.51449576, 0.47173197, 0.31337745, 0.18191320, 0.09457419, 0.04096558, 0.01419856,
-            0.00369997,
-        ],
-    ];
-    for band in 0..nbands {
-        for i in 0..8 {
-            let u = grbuf[band * 18 + 18 + i];
-            let d = grbuf[band * 18 + 17 - i];
-            grbuf[band * 18 + 18 + i] = u * G_AA[0][i] - d * G_AA[1][i];
-            grbuf[band * 18 + 17 - i] = u * G_AA[1][i] + d * G_AA[0][i];
-        }
-    }
-}
-
-fn l3_dct_9(y: &mut [f32; 9]) {
-    let mut s0 = y[0];
-    let mut s2 = y[2];
-    let mut s4 = y[4];
-    let mut s6 = y[6];
-    let mut s8 = y[8];
-    let t0 = s0 + s6 * 0.5;
-    s0 -= s6;
-    let t4 = (s4 + s2) * 0.93969262;
-    let t2 = (s8 + s2) * 0.76604444;
-    s6 = (s4 - s8) * 0.17364818;
-    s4 += s8 - s2;
-
-    s2 = s0 - s4 * 0.5;
-    y[4] = s4 + s0;
-    s8 = t0 - t2 + s6;
-    s0 = t0 - t4 + t2;
-    s4 = t0 + t4 - s6;
-
-    let mut s1 = y[1];
-    let mut s3 = y[3];
-    let mut s5 = y[5];
-    let mut s7 = y[7];
-    s3 *= 0.86602540;
-    let t0 = (s5 + s1) * 0.98480775;
-    let t4 = (s5 - s7) * 0.34202014;
-    let t2 = (s1 + s7) * 0.64278761;
-    s1 = (s1 - s5 - s7) * 0.86602540;
-
-    s5 = t0 - s3 - t2;
-    s7 = t4 - s3 - t0;
-    s3 = t4 + s3 - t2;
-
-    y[0] = s4 - s7;
-    y[1] = s2 + s1;
-    y[2] = s0 - s3;
-    y[3] = s8 + s5;
-    y[5] = s8 - s5;
-    y[6] = s0 + s3;
-    y[7] = s2 - s1;
-    y[8] = s4 + s7;
-}
-
-fn l3_imdct36(grbuf: &mut [f32], overlap: &mut [f32], window: &[f32; 18], nbands: usize) {
-    for j in 0..nbands {
-        let gr_slice = &mut grbuf[j * 18..];
-        let overlap_slice = &mut overlap[j * 9..];
-        let mut co = [0.0; 9];
-        let mut si = [0.0; 9];
-        co[0] = -gr_slice[0];
-        si[0] = gr_slice[17];
-        for i in 0..4 {
-            si[8 - 2 * i] = gr_slice[4 * i + 1] - gr_slice[4 * i + 2];
-            co[1 + 2 * i] = gr_slice[4 * i + 1] + gr_slice[4 * i + 2];
-            si[7 - 2 * i] = gr_slice[4 * i + 4] - gr_slice[4 * i + 3];
-            co[2 + 2 * i] = -(gr_slice[4 * i + 3] + gr_slice[4 * i + 4]);
-        }
-        l3_dct_9(&mut co);
-        l3_dct_9(&mut si);
-
-        si[1] = -si[1];
-        si[3] = -si[3];
-        si[5] = -si[5];
-        si[7] = -si[7];
-        const G_TWID9: [f32; 18] = [
-            0.73727734, 0.79335334, 0.84339145, 0.88701083, 0.92387953, 0.95371695, 0.97629601,
-            0.99144486, 0.99904822, 0.67559021, 0.60876143, 0.53729961, 0.46174861, 0.38268343,
-            0.30070580, 0.21643961, 0.13052619, 0.04361938,
-        ];
-        for i in 0..9 {
-            let ovl = overlap_slice[i];
-            let sum = co[i] * G_TWID9[9 + i] + si[i] * G_TWID9[i];
-            overlap_slice[i] = co[i] * G_TWID9[i] - si[i] * G_TWID9[9 + i];
-            gr_slice[i] = ovl * window[i] - sum * window[9 + i];
-            gr_slice[17 - i] = ovl * window[9 + i] + sum * window[i];
-        }
-    }
-}
-
-fn l3_idct3(x0: f32, x1: f32, x2: f32) -> [f32; 3] {
-    let m1 = x1 * 0.86602540;
-    let a1 = x0 - x2 * 0.5;
-    [a1 + m1, x0 + x2, a1 - m1]
-}
-
-fn l3_imdct12(x: &[f32], dst: &mut [f32], overlap: &mut [f32]) {
-    let co = l3_idct3(-x[0], x[6] + x[3], x[12] + x[9]);
-    let mut si = l3_idct3(x[15], x[12] - x[9], x[6] - x[3]);
-    si[1] = -si[1];
-    const G_TWID3: [f32; 6] = [
-        0.79335334, 0.92387953, 0.99144486, 0.60876143, 0.38268343, 0.13052619,
-    ];
-    for i in 0..3 {
-        let ovl = overlap[i];
-        let sum = co[i] * G_TWID3[3 + i] + si[i] * G_TWID3[i];
-        overlap[i] = co[i] * G_TWID3[i] - si[i] * G_TWID3[3 + i];
-        dst[i] = ovl * G_TWID3[2 - i] - sum * G_TWID3[5 - i];
-        dst[5 - i] = ovl * G_TWID3[5 - i] + sum * G_TWID3[2 - i];
-    }
-}
-
-fn l3_imdct_short(grbuf: &mut [f32], overlap: &mut [f32], nbands: usize) {
-    for j in 0..nbands {
-        let gr_slice = &mut grbuf[j * 18..];
-        let overlap_slice = &mut overlap[j * 9..];
-        let mut tmp = [0.0; 18];
-        tmp.copy_from_slice(&gr_slice[..18]);
-        gr_slice[..6].copy_from_slice(&overlap_slice[..6]);
-        l3_imdct12(&tmp, &mut gr_slice[6..], &mut overlap_slice[6..]);
-        l3_imdct12(&tmp[1..], &mut gr_slice[12..], &mut overlap_slice[6..]);
-        let (over1, over2) = overlap_slice.split_at_mut(6);
-        l3_imdct12(&tmp[2..], over1, over2);
-    }
-}
-
-fn l3_change_sign(grbuf: &mut [f32; 576]) {
-    for j in (18..576).step_by(36) {
-        for i in (1..18).step_by(2) {
-            grbuf[i + j] = -grbuf[i + j];
-        }
-    }
-}
-
-fn l3_imdct_gr(grbuf: &mut [f32; 576], overlap: &mut [f32], block_type: u8, n_long_bands: usize) {
-    const G_MDCT_WINDOW: [[f32; 18]; 2] = [
-        [
-            0.99904822, 0.99144486, 0.97629601, 0.95371695, 0.92387953, 0.88701083, 0.84339145,
-            0.79335334, 0.73727734, 0.04361938, 0.13052619, 0.21643961, 0.30070580, 0.38268343,
-            0.46174861, 0.53729961, 0.60876143, 0.67559021,
-        ],
-        [
-            1., 1., 1., 1., 1., 1., 0.99144486, 0.92387953, 0.79335334, 0., 0., 0., 0., 0., 0.,
-            0.13052619, 0.38268343, 0.60876143,
-        ],
-    ];
-    if n_long_bands > 0 {
-        l3_imdct36(grbuf, overlap, &G_MDCT_WINDOW[0], n_long_bands);
-    }
-    let gr_slice = &mut grbuf[18 * n_long_bands..];
-    let overlap_slice = &mut overlap[9 * n_long_bands..];
-    if block_type == SHORT_BLOCK_TYPE {
-        l3_imdct_short(gr_slice, overlap_slice, 32 - n_long_bands);
-    } else {
-        let window = &G_MDCT_WINDOW[(block_type == STOP_BLOCK_TYPE) as usize];
-        l3_imdct36(gr_slice, overlap_slice, window, 32 - n_long_bands);
-    }
-}
-
 impl Default for Decoder {
     fn default() -> Self {
         Self::new()
@@ -782,10 +607,9 @@ impl Decoder {
         for i in 0..granules {
             scratch.grbuf = [[0.; 576]; 2];
             self.l3_decode(&mut scratch, i * channels, channels)?;
-            mp3d_synth_granule(
+            mp3::synthesize(
                 &mut self.qmf_state,
                 &mut scratch.grbuf,
-                18,
                 channels,
                 &mut pcm[i * channels * 576..],
                 &mut scratch.syn,
@@ -793,7 +617,7 @@ impl Decoder {
         }
         self.l3_save_reservoir(&scratch);
         let output = &pcm[..576 * granules * channels];
-        if output.iter().any(|x| !x.is_finite()) {
+        if !audio::finite(output) {
             return Err(BAD);
         }
         PcmBlock::from_interleaved(packet.stream.media, output)
@@ -850,16 +674,14 @@ impl Decoder {
                 let sfb = &gr.sfbtab[gr.n_long_sfb as usize..];
                 l3_reorder(&mut grbuf[n_long_bands * 18..], &mut scratch.syn, sfb);
             }
-            l3_antialias(grbuf, aa_bands);
-
-            l3_imdct_gr(
+            mp3::antialias(grbuf, aa_bands);
+            mp3::hybrid(
                 grbuf,
                 &mut self.mdct_overlap[ch],
-                gr.block_type,
+                gr.block_type == SHORT_BLOCK_TYPE,
+                gr.block_type == STOP_BLOCK_TYPE,
                 n_long_bands,
             );
-
-            l3_change_sign(grbuf);
         }
         Ok(())
     }
@@ -1195,243 +1017,6 @@ fn l3_decode_scalefactors(
     let gain = l3_ldexp_q2((1 << (MAX_SCFI / 4)) as f32, MAX_SCFI - gain_exp);
     for i in 0..(gr.n_long_sfb + gr.n_short_sfb) as usize {
         scf[i] = l3_ldexp_q2(gain, (iscf[i] as i32) << scf_shift);
-    }
-}
-
-fn mp3d_dct_ii(grbuf: &mut [f32; 576], n: usize) {
-    const G_SEC: [f32; 24] = [
-        10.19000816,
-        0.50060302,
-        0.50241929,
-        3.40760851,
-        0.50547093,
-        0.52249861,
-        2.05778098,
-        0.51544732,
-        0.56694406,
-        1.48416460,
-        0.53104258,
-        0.64682180,
-        1.16943991,
-        0.55310392,
-        0.78815460,
-        0.97256821,
-        0.58293498,
-        1.06067765,
-        0.83934963,
-        0.62250412,
-        1.72244716,
-        0.74453628,
-        0.67480832,
-        5.10114861,
-    ];
-    let mut t: [[f32; 8]; 4] = [[0.0; 8]; 4];
-    for k in 0..n {
-        for i in 0..8 {
-            let x0 = grbuf[k + i * 18];
-            let x1 = grbuf[k + (15 - i) * 18];
-            let x2 = grbuf[k + (16 + i) * 18];
-            let x3 = grbuf[k + (31 - i) * 18];
-            let t0 = x0 + x3;
-            let t1 = x1 + x2;
-            let t2 = (x1 - x2) * G_SEC[3 * i];
-            let t3 = (x0 - x3) * G_SEC[3 * i + 1];
-            t[0][i] = t0 + t1;
-            t[1][i] = (t0 - t1) * G_SEC[3 * i + 2];
-            t[2][i] = t3 + t2;
-            t[3][i] = (t3 - t2) * G_SEC[3 * i + 2];
-        }
-
-        for ti in &mut t {
-            let mut x0 = ti[0];
-            let mut x1 = ti[1];
-            let mut x2 = ti[2];
-            let mut x3 = ti[3];
-            let mut x4 = ti[4];
-            let mut x5 = ti[5];
-            let mut x6 = ti[6];
-            let mut x7 = ti[7];
-            let mut xt = x0 - x7;
-            x0 += x7;
-            x7 = x1 - x6;
-            x1 += x6;
-            x6 = x2 - x5;
-            x2 += x5;
-            x5 = x3 - x4;
-            x3 += x4;
-            x4 = x0 - x3;
-            x0 += x3;
-            x3 = x1 - x2;
-            x1 += x2;
-            ti[0] = x0 + x1;
-            ti[4] = (x0 - x1) * 0.70710677;
-            x5 += x6;
-            x6 = (x6 + x7) * 0.70710677;
-            x7 += xt;
-            x3 = (x3 + x4) * 0.70710677;
-            x5 -= x7 * 0.198912367;
-            x7 += x5 * 0.382683432;
-            x5 -= x7 * 0.198912367;
-            x0 = xt - x6;
-            xt += x6;
-            ti[1] = (xt + x7) * 0.50979561;
-            ti[2] = (x4 + x3) * 0.54119611;
-            ti[3] = (x0 - x5) * 0.60134488;
-            ti[5] = (x0 + x5) * 0.89997619;
-            ti[6] = (x4 - x3) * 1.30656302;
-            ti[7] = (xt - x7) * 2.56291556;
-        }
-
-        for i in 0..7 {
-            grbuf[(i * 4) * 18 + k] = t[0][i];
-            grbuf[(i * 4 + 1) * 18 + k] = t[2][i] + t[3][i] + t[3][i + 1];
-            grbuf[(i * 4 + 2) * 18 + k] = t[1][i] + t[1][i + 1];
-            grbuf[(i * 4 + 3) * 18 + k] = t[2][i + 1] + t[3][i] + t[3][i + 1];
-        }
-        grbuf[28 * 18 + k] = t[0][7];
-        grbuf[29 * 18 + k] = t[2][7] + t[3][7];
-        grbuf[30 * 18 + k] = t[1][7];
-        grbuf[31 * 18 + k] = t[3][7];
-    }
-}
-
-fn mp3d_scale_pcm(sample: f32) -> Sample {
-    sample * (1. / 32768.)
-}
-#[allow(clippy::identity_op, clippy::erasing_op)]
-fn mp3d_synth_pair(pcm: &mut [Sample], nch: usize, z: &[f32]) {
-    let mut a = (z[14 * 64] - z[0]) * 29.;
-    a += (z[1 * 64] + z[13 * 64]) * 213.;
-    a += (z[12 * 64] - z[2 * 64]) * 459.;
-    a += (z[3 * 64] + z[11 * 64]) * 2037.;
-    a += (z[10 * 64] - z[4 * 64]) * 5153.;
-    a += (z[5 * 64] + z[9 * 64]) * 6574.;
-    a += (z[8 * 64] - z[6 * 64]) * 37489.;
-    a += z[7 * 64] * 75038.;
-    pcm[0] = mp3d_scale_pcm(a);
-
-    a = z[14 * 64 + 2] * 104.;
-    a += z[12 * 64 + 2] * 1567.;
-    a += z[10 * 64 + 2] * 9727.;
-    a += z[8 * 64 + 2] * 64019.;
-    a += z[6 * 64 + 2] * -9975.;
-    a += z[4 * 64 + 2] * -45.;
-    a += z[2 * 64 + 2] * 146.;
-    a += z[0 * 64 + 2] * -5.;
-    pcm[16 * nch] = mp3d_scale_pcm(a);
-}
-
-fn mp3d_synth(
-    grbuf: &[[f32; 576]; 2],
-    band: usize,
-    dstl: &mut [Sample],
-    nch: usize,
-    lins: &mut [f32],
-) {
-    const G_WIN: &[f32] = &[
-        -1., 26., -31., 208., 218., 401., -519., 2063., 2000., 4788., -5517., 7134., 5959., 35640.,
-        -39336., 74992., -1., 24., -35., 202., 222., 347., -581., 2080., 1952., 4425., -5879.,
-        7640., 5288., 33791., -41176., 74856., -1., 21., -38., 196., 225., 294., -645., 2087.,
-        1893., 4063., -6237., 8092., 4561., 31947., -43006., 74630., -1., 19., -41., 190., 227.,
-        244., -711., 2085., 1822., 3705., -6589., 8492., 3776., 30112., -44821., 74313., -1., 17.,
-        -45., 183., 228., 197., -779., 2075., 1739., 3351., -6935., 8840., 2935., 28289., -46617.,
-        73908., -1., 16., -49., 176., 228., 153., -848., 2057., 1644., 3004., -7271., 9139., 2037.,
-        26482., -48390., 73415., -2., 14., -53., 169., 227., 111., -919., 2032., 1535., 2663.,
-        -7597., 9389., 1082., 24694., -50137., 72835., -2., 13., -58., 161., 224., 72., -991.,
-        2001., 1414., 2330., -7910., 9592., 70., 22929., -51853., 72169., -2., 11., -63., 154.,
-        221., 36., -1064., 1962., 1280., 2006., -8209., 9750., -998., 21189., -53534., 71420., -2.,
-        10., -68., 147., 215., 2., -1137., 1919., 1131., 1692., -8491., 9863., -2122., 19478.,
-        -55178., 70590., -3., 9., -73., 139., 208., -29., -1210., 1870., 970., 1388., -8755.,
-        9935., -3300., 17799., -56778., 69679., -3., 8., -79., 132., 200., -57., -1283., 1817.,
-        794., 1095., -8998., 9966., -4533., 16155., -58333., 68692., -4., 7., -85., 125., 189.,
-        -83., -1356., 1759., 605., 814., -9219., 9959., -5818., 14548., -59838., 67629., -4., 7.,
-        -91., 117., 177., -106., -1428., 1698., 402., 545., -9416., 9916., -7154., 12980., -61289.,
-        66494., -5., 6., -97., 111., 163., -127., -1498., 1634., 185., 288., -9585., 9838., -8540.,
-        11455., -62684., 65290.,
-    ];
-    let right_ix = nch - 1;
-    const Z_OFF: usize = 15 * 64;
-    lins[Z_OFF + 4 * 15] = grbuf[0][18 * 16 + band];
-    lins[Z_OFF + 4 * 15 + 1] = grbuf[right_ix][18 * 16 + band];
-    lins[Z_OFF + 4 * 15 + 2] = grbuf[0][band];
-    lins[Z_OFF + 4 * 15 + 3] = grbuf[right_ix][band];
-
-    lins[Z_OFF + 4 * 31] = grbuf[0][1 + 18 * 16 + band];
-    lins[Z_OFF + 4 * 31 + 1] = grbuf[right_ix][1 + 18 * 16 + band];
-    lins[Z_OFF + 4 * 31 + 2] = grbuf[0][1 + band];
-    lins[Z_OFF + 4 * 31 + 3] = grbuf[right_ix][1 + band];
-
-    mp3d_synth_pair(&mut dstl[right_ix..], nch, &lins[4 * 15 + 1..]);
-    mp3d_synth_pair(
-        &mut dstl[right_ix + 32 * nch..],
-        nch,
-        &lins[4 * 15 + 64 + 1..],
-    );
-    mp3d_synth_pair(dstl, nch, &lins[4 * 15..]);
-    mp3d_synth_pair(&mut dstl[32 * nch..], nch, &lins[4 * 15 + 64..]);
-
-    for i in (0..15).rev() {
-        let ix = Z_OFF + 4 * i;
-        lins[ix] = grbuf[0][18 * (31 - i) + band];
-        lins[ix + 1] = grbuf[right_ix][18 * (31 - i) + band];
-        lins[ix + 2] = grbuf[0][1 + 18 * (31 - i) + band];
-        lins[ix + 3] = grbuf[right_ix][1 + 18 * (31 - i) + band];
-        lins[ix + 64] = grbuf[0][1 + 18 * (1 + i) + band];
-        lins[ix + 65] = grbuf[right_ix][1 + 18 * (1 + i) + band];
-        lins[ix - 62] = grbuf[0][18 * (1 + i) + band];
-        lins[ix - 61] = grbuf[right_ix][18 * (1 + i) + band];
-        let mut a = [0.0; 4];
-        let mut b = [0.0; 4];
-        for k in 0..4 {
-            let w0 = G_WIN[(14 - i) * 16 + k * 4];
-            let w1 = G_WIN[(14 - i) * 16 + k * 4 + 1];
-            let z_ix = ix - k * 2 * 64;
-            let y_ix = ix - (15 - k * 2) * 64;
-            for j in 0..4 {
-                b[j] += lins[z_ix + j] * w1 + lins[y_ix + j] * w0;
-                a[j] += lins[z_ix + j] * w0 - lins[y_ix + j] * w1;
-            }
-            let w2 = G_WIN[(14 - i) * 16 + k * 4 + 2];
-            let w3 = G_WIN[(14 - i) * 16 + k * 4 + 3];
-            for j in 0..4 {
-                b[j] += lins[z_ix - 64 + j] * w3 + lins[y_ix + 64 + j] * w2;
-                a[j] += lins[y_ix + 64 + j] * w3 - lins[z_ix - 64 + j] * w2;
-            }
-        }
-
-        dstl[right_ix + (15 - i) * nch] = mp3d_scale_pcm(a[1]);
-        dstl[right_ix + (17 + i) * nch] = mp3d_scale_pcm(b[1]);
-        dstl[(15 - i) * nch] = mp3d_scale_pcm(a[0]);
-        dstl[(17 + i) * nch] = mp3d_scale_pcm(b[0]);
-        dstl[right_ix + (47 - i) * nch] = mp3d_scale_pcm(a[3]);
-        dstl[right_ix + (49 + i) * nch] = mp3d_scale_pcm(b[3]);
-        dstl[(47 - i) * nch] = mp3d_scale_pcm(a[2]);
-        dstl[(49 + i) * nch] = mp3d_scale_pcm(b[2]);
-    }
-}
-
-fn mp3d_synth_granule(
-    qmf_state: &mut [f32; 15 * 64],
-    grbuf: &mut [[f32; 576]; 2],
-    nbands: usize,
-    nch: usize,
-    pcm: &mut [Sample],
-    lins: &mut [f32],
-) {
-    for gr in &mut grbuf[..nch] {
-        mp3d_dct_ii(gr, nbands);
-    }
-
-    lins[..15 * 64].copy_from_slice(qmf_state);
-    for i in (0..nbands).step_by(2) {
-        mp3d_synth(grbuf, i, &mut pcm[32 * nch * i..], nch, &mut lins[i * 64..]);
-    }
-    if nch == 1 {
-        for i in (0..15 * 64).step_by(2) {
-            qmf_state[i] = lins[nbands * 64 + i];
-        }
-    } else {
-        qmf_state.copy_from_slice(&lins[nbands * 64..][..15 * 64]);
     }
 }
 

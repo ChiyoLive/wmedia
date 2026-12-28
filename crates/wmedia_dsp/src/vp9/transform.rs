@@ -1,5 +1,4 @@
-//! Inverse transforms in one dimension. The same code transforms single
-//! coefficients and vectors of them.
+//! One-dimensional inverse transforms shared by the portable and native schedules.
 #![allow(clippy::too_many_arguments)]
 
 /// One coefficient from each of several transforms.
@@ -16,6 +15,7 @@ pub trait Lane: Copy {
     fn mix_two(x: Self, a: i32, y: Self, b: i32, z: Self, c: i32, w: Self, d: i32) -> [Self; 2];
 }
 
+// The handwritten 8-bit kernels use one coefficient for the DC-only shortcut.
 // Only invalid streams have larger numbers. The vectors handle them like this.
 #[inline(always)]
 fn narrow(v: i32) -> i16 {
@@ -51,38 +51,6 @@ impl Lane for i16 {
         [first.wrapping_add(second), first.wrapping_sub(second)].map(narrow)
     }
 }
-
-/// For samples of more than eight bits.
-impl Lane for i32 {
-    #[inline(always)]
-    fn zero() -> Self {
-        0
-    }
-    #[inline(always)]
-    fn plus(self, other: Self) -> Self {
-        self.wrapping_add(other)
-    }
-    #[inline(always)]
-    fn minus(self, other: Self) -> Self {
-        self.wrapping_sub(other)
-    }
-    #[inline(always)]
-    fn scale(self, a: i32) -> Self {
-        self.mix(a, 0, 0)
-    }
-    #[inline(always)]
-    fn mix(self, a: i32, other: Self, b: i32) -> Self {
-        let sum = i64::from(self) * i64::from(a) + i64::from(other) * i64::from(b);
-        ((sum + (1 << 13)) >> 14) as i32
-    }
-    #[inline(always)]
-    fn mix_two(x: Self, a: i32, y: Self, b: i32, z: Self, c: i32, w: Self, d: i32) -> [Self; 2] {
-        let first = i64::from(x) * i64::from(a) + i64::from(y) * i64::from(b);
-        let second = i64::from(z) * i64::from(c) + i64::from(w) * i64::from(d);
-        [first + second, first - second].map(|v| ((v + (1 << 13)) >> 14) as i32)
-    }
-}
-
 // 2¹⁴ · cos(i · π / 64)
 pub(crate) const C: [i32; 32] = [
     16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426, 15137, 14811, 14449, 14053, 13623,

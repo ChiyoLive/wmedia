@@ -207,9 +207,12 @@ impl Channel {
             &a_q12[..order],
         );
         let inv_gain_q30 = inverse32_varq(self.plc.prev_gain_q16[1], 46).min(i32::MAX >> 1);
-        for i in start + order..ltp_mem {
-            s_ltp_q14[i] = smulwb(inv_gain_q30, s_ltp[i].into());
-        }
+        let history = start + order..ltp_mem;
+        wmedia_dsp::opus::gain_from_short(
+            &mut s_ltp_q14[history.clone()],
+            &s_ltp[history],
+            inv_gain_q30,
+        );
 
         // Long-term synthesis.
         let b_q14 = &mut self.plc.ltp_coef_q14;

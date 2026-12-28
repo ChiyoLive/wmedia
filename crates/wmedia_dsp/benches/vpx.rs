@@ -18,8 +18,8 @@ mod native {
     }
 
     fn vp8(c: &mut Criterion) {
-        let mut tables = vec![("scalar", Vp8Fns::scalar())];
-        if !std::ptr::eq(Vp8Fns::detect(), Vp8Fns::scalar()) {
+        let mut tables = vec![("portable", Vp8Fns::portable())];
+        if !std::ptr::eq(Vp8Fns::detect(), Vp8Fns::portable()) {
             tables.push(("detected", Vp8Fns::detect()));
         }
         let (src, mut dst) = (samples::<u8>(), samples::<u8>());
@@ -63,8 +63,8 @@ mod native {
     }
 
     fn vp9<S: Sample>(c: &mut Criterion, bits: usize) {
-        let mut tables = vec![("scalar", Vp9Fns::<S>::scalar())];
-        if !std::ptr::eq(S::kernels(), Vp9Fns::scalar()) {
+        let mut tables = vec![("portable", Vp9Fns::<S>::portable())];
+        if !std::ptr::eq(S::kernels(), Vp9Fns::portable()) {
             tables.push(("detected", S::kernels()));
         }
         let (src, mut dst) = (samples::<S>(), samples::<S>());

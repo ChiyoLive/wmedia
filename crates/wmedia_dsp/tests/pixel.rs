@@ -1,5 +1,5 @@
 //! Test arbitrary chroma rows with independent alignment for all three planes.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(feature = "pixel", not(target_arch = "wasm32")))]
 
 use proptest::prelude::*;
 use wmedia_dsp::pixel::Layout;
@@ -21,7 +21,7 @@ proptest! {
             uv[c + 2 * i + 1] = y;
         }
 
-        for layout in [Layout::scalar(), Layout::detect()] {
+        for layout in [Layout::new(fearless_simd::Level::fallback()), Layout::portable(), Layout::detect()] {
             let mut out = vec![0xc3; uv.len()];
             let mut left = vec![0xa1; u.len()];
             let mut right = vec![0xb2; v.len()];
@@ -41,6 +41,43 @@ proptest! {
             prop_assert!(layout.split(both, &mut left[a..a+n], &mut right[b..b+n]));
             prop_assert_eq!(&left, &u);
             prop_assert_eq!(&right, &v);
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn half_row_is_the_rounded_mean_of_each_cell(
+        cells in prop::collection::vec(any::<[u8; 4]>(), 0..=257),
+    ) {
+        let top: Vec<_> = cells.iter().flat_map(|p| [p[0],p[1]]).collect();
+        let bottom: Vec<_> = cells.iter().flat_map(|p| [p[2],p[3]]).collect();
+        let expected: Vec<_> = cells.iter().map(|p| {
+            (p.iter().map(|&v| f64::from(v)).sum::<f64>() / 4.).round() as u8
+        }).collect();
+        for level in [fearless_simd::Level::fallback(), fearless_simd::Level::baseline(), fearless_simd::Level::new()] {
+            let mut out = vec![0xcc; cells.len()+2];
+            fearless_simd::dispatch!(level, s => wmedia_dsp::pixel::half_row(
+                s, &top, &bottom, &mut out[1..=cells.len()]
+            ));
+            prop_assert_eq!(&out[1..=cells.len()], expected.as_slice());
+            prop_assert_eq!((out[0],out[cells.len()+1]),(0xcc,0xcc));
+        }
+    }
+}
+
+#[test]
+fn red_blue_swap_preserves_hidden_colors_and_partial_rows() {
+    for n in 0..=67 {
+        let rgba: Vec<u8> = (0..n).flat_map(|i| [i, 255 - i, 77, i % 2]).collect();
+        let expected: Vec<u8> = (0..n).flat_map(|i| [77, 255 - i, i, i % 2]).collect();
+        for level in [
+            fearless_simd::Level::fallback(),
+            fearless_simd::Level::new(),
+        ] {
+            let mut output = vec![0; rgba.len()];
+            fearless_simd::dispatch!(level, s => wmedia_dsp::pixel::swap_rb(s,&rgba,&mut output));
+            assert_eq!(output, expected);
         }
     }
 }

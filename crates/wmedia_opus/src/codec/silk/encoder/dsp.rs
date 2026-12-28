@@ -6,9 +6,11 @@
 //! energy_FLP.c, inner_product_FLP.c, and apply_sine_window_FLP.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::fixed::sat16;
 use super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR};
 use super::MAX_SHAPE_LPC_ORDER;
+pub(super) use wmedia_dsp::opus::{
+    float_to_short as float2short, inner_product, short_to_float as short2float,
+};
 
 /// `SILK_MAX_ORDER_LPC`: the highest order Schur and Burg take.
 const MAX_ORDER_LPC: usize = 24;
@@ -38,37 +40,6 @@ pub(super) fn log2(x: f64) -> f32 {
 /// `silk_sigmoid`.
 pub(super) fn sigmoid(x: f32) -> f32 {
     (1.0 / (1.0 + f64::from(-x).exp())) as f32
-}
-
-/// `silk_short2float_array`.
-pub(super) fn short2float(out: &mut [f32], input: &[i16]) {
-    for (out, &x) in out.iter_mut().zip(input) {
-        *out = f32::from(x);
-    }
-}
-
-/// `silk_float2short_array`: round and saturate.
-pub(super) fn float2short(out: &mut [i16], input: &[f32]) {
-    for (out, &x) in out.iter_mut().zip(input) {
-        *out = sat16(float2int(x));
-    }
-}
-
-/// `silk_inner_product_FLP` over `a.len()` samples, accumulated in double precision.
-pub(super) fn inner_product(a: &[f32], b: &[f32]) -> f64 {
-    let (a4, a_tail) = a.as_chunks::<4>();
-    let (b4, b_tail) = b[..a.len()].as_chunks::<4>();
-    let mut result = 0.0f64;
-    for (a, b) in a4.iter().zip(b4) {
-        result += f64::from(a[0]) * f64::from(b[0])
-            + f64::from(a[1]) * f64::from(b[1])
-            + f64::from(a[2]) * f64::from(b[2])
-            + f64::from(a[3]) * f64::from(b[3]);
-    }
-    for (&a, &b) in a_tail.iter().zip(b_tail) {
-        result += f64::from(a) * f64::from(b);
-    }
-    result
 }
 
 /// `silk_energy_FLP`, accumulated in double precision.
@@ -230,22 +201,7 @@ pub(super) fn lpc_analysis_filter(r: &mut [f32], pred_coef: &[f32], s: &[f32]) {
 /// others, so they vectorize.
 fn lpc_analysis_filter_order<const ORDER: usize>(r: &mut [f32], pred_coef: &[f32], s: &[f32]) {
     let coef: &[f32; ORDER] = pred_coef.try_into().expect("ORDER coefficients");
-    assert!(
-        ORDER <= r.len(),
-        "LPC order {ORDER} exceeds length {}",
-        r.len()
-    );
-    let s = &s[..r.len()];
-    // C unrolls each order into one expression; summing left to right is the same.
-    for (ix, r) in r.iter_mut().enumerate().skip(ORDER) {
-        let history: &[f32; ORDER] = s[ix - ORDER..ix].try_into().expect("ORDER samples");
-        let mut pred = history[ORDER - 1] * coef[0];
-        for j in 1..ORDER {
-            pred += history[ORDER - 1 - j] * coef[j];
-        }
-        *r = s[ix] - pred;
-    }
-    r[..ORDER].fill(0.0);
+    wmedia_dsp::opus::lpc_residual(r, coef, s);
 }
 
 /// `silk_burg_modified_FLP`: prediction coefficients of order `a.len()` from `nb_subfr`
@@ -402,15 +358,8 @@ pub(super) fn ltp_analysis_filter(
         let lag = usize::try_from(pitch_l[k]).expect("a negative pitch lag");
         // C's `x_lag_ptr[LTP_ORDER / 2 - j]`, which starts at `x_ptr - lag`.
         let lagged = pos - lag - LTP_ORDER / 2;
-        let btmp = &b[k * LTP_ORDER..(k + 1) * LTP_ORDER];
-        let inv_gain = inv_gains[k];
-        for (i, res) in res.iter_mut().enumerate() {
-            let mut r = x[pos + i];
-            for (j, &bj) in btmp.iter().enumerate() {
-                r -= bj * x[lagged + i + LTP_ORDER - 1 - j];
-            }
-            *res = r * inv_gain;
-        }
+        let coef = b[k * LTP_ORDER..].first_chunk::<LTP_ORDER>().unwrap();
+        wmedia_dsp::opus::ltp_residual(res, &x[pos..], &x[lagged..], coef, inv_gains[k]);
     }
 }
 

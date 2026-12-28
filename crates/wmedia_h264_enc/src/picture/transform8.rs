@@ -1,6 +1,6 @@
 //! Luma 8×8 transform with flat scaling, H.264 §8.5.
 use super::{LumaTrial, trellis::Price};
-use wmedia_dsp::h264::DspFns;
+use wmedia_dsp::h264::{self, DspFns};
 
 const SCAN: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -55,16 +55,7 @@ static FACTORS: [Factors; 6] = factors();
 /// Prefer a larger basis when adjacent residuals are correlated. Four
 /// evenly spaced rows sample all quadrants without a second transform.
 pub(super) fn correlated(trial: &LumaTrial) -> bool {
-    let mut sum = 0;
-    let mut diff = 0;
-    for y in [1, 5, 9, 13] {
-        let residual: [i16; 16] =
-            std::array::from_fn(|x| i16::from(trial.src[y][x]) - i16::from(trial.pred[y][x]));
-        for &[a, b] in residual.as_chunks::<2>().0 {
-            sum += i32::from((a + b).abs());
-            diff += i32::from((a - b).abs());
-        }
-    }
+    let [sum, diff] = h264::residual_pairs(&trial.src, &trial.pred);
     sum > 2 * diff
 }
 
@@ -92,8 +83,7 @@ pub(super) fn encode(
 fn trellis(coeff: &[i32; 64], qp: u8, price: Price<'_>) -> [i32; 64] {
     let f = &FACTORS[usize::from(qp % 6)];
     let exp = qp / 6;
-    let levels =
-        std::array::from_fn(|i| (coeff[i].abs() * f.mul[i] + (1 << (15 + exp))) >> (16 + exp));
+    let levels = h264::nearest_levels(coeff, &f.mul, 16 + u32::from(exp));
     price.search(coeff, levels, &SCAN, |i, v| {
         let step = i64::from(f.scale[i]) << exp;
         (NORM[i % 4] * NORM[i / 8 % 4] * step * step, v * step)
@@ -126,10 +116,7 @@ fn encode_block(
         };
         trellis(&coeff, qp, price)
     } else {
-        std::array::from_fn(|i| {
-            let v = coeff[i];
-            v.signum() * ((v.abs() * f.mul[i] + bias) >> shift)
-        })
+        h264::quantize(&coeff, &f.mul, bias, u32::from(shift))
     };
     // With no AC, both inverse passes broadcast DC without a right shift.
     // Fold the DC test into the existing zero scan and round only once.
@@ -142,18 +129,12 @@ fn encode_block(
         *scanned = [0; 64];
         scanned[0] = dc;
         let scaled = (((dc * f.scale[0]) << exp) + 2) >> 2;
-        let (x, y) = (q % 2 * 8, q / 2 * 8);
-        let delta = (scaled + 32) >> 6;
-        for row in &mut trial.pred[y..y + 8] {
-            for pixel in &mut row[x..x + 8] {
-                *pixel = (i32::from(*pixel) + delta).clamp(0, 255) as u8;
-            }
-        }
+        h264::add_dc8(&mut trial.pred, q, (scaled + 32) >> 6);
         return true;
     }
     raster[0] = dc;
     *scanned = SCAN.map(|i| raster[i]);
-    let scaled = std::array::from_fn(|i| (((raster[i] * f.scale[i]) << exp) + 2) >> 2);
+    let scaled = h264::rescale(&raster, &f.scale, u32::from(exp), 2);
 
     dsp.add_inverse_8x8(&mut trial.pred, q, &scaled)
         .expect("luma quadrant");
@@ -167,17 +148,7 @@ impl LumaTrial {
         self.edge_strength() < 40
     }
     pub(super) fn edge_strength(&self) -> u8 {
-        let mut worst = [0; 16];
-        for y in 0..16 {
-            let row = &self.src[y];
-            let prev = &self.src[y.saturating_sub(1)];
-            for x in 0usize..16 {
-                worst[x] = worst[x]
-                    .max(row[x].abs_diff(prev[x]))
-                    .max(row[x].abs_diff(row[x.saturating_sub(1)]));
-            }
-        }
-        worst.into_iter().max().unwrap()
+        h264::edge_strength(&self.src)
     }
 }
 
@@ -223,16 +194,7 @@ impl super::Component {
             let mut costs = if self.intra_satd {
                 self.dsp.intra8_satd(&source(), top, left, dc)
             } else {
-                let mut costs = [0u32; 3];
-                for (j, &l) in left.iter().enumerate() {
-                    for (k, &t) in top.iter().enumerate() {
-                        let v = trial.src[dy + j][dx + k];
-                        costs[0] += u32::from(v.abs_diff(t));
-                        costs[1] += u32::from(v.abs_diff(l));
-                        costs[2] += u32::from(v.abs_diff(dc));
-                    }
-                }
-                costs
+                h264::intra_sad(&source(), top, left, dc)
             };
             for (m, cost) in costs.iter_mut().enumerate() {
                 if m != usize::from(predicted) {
@@ -312,7 +274,7 @@ fn flat_residual_has_only_dc_and_reconstructs_at_qp_zero() {
 
 #[test]
 fn dc_shortcut_matches_full_inverse_at_every_qp() {
-    let dsp = DspFns::scalar();
+    let dsp = DspFns::portable();
     for qp in 0..=51 {
         let f = &FACTORS[usize::from(qp % 6)];
         let exp = qp / 6;

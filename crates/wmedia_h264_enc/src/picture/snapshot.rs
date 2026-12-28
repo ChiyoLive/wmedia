@@ -128,7 +128,7 @@ fn restoring_a_trial_preserves_cabac_and_only_the_current_block() {
         width: 34.try_into().unwrap(),
         height: 34.try_into().unwrap(),
     };
-    let mut p = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let mut p = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
     let mut c = cabac::State::new(28, true);
     let mut w = BitWriter::default();
     let mut retained = Saved::new();
@@ -198,7 +198,7 @@ fn a_long_carry_or_unaligned_writer_falls_back_to_reencoding() {
         width: 16.try_into().unwrap(),
         height: 16.try_into().unwrap(),
     };
-    let p = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+    let p = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
     let c = cabac::State::new(30, true);
     let mut w = BitWriter::default();
     let mut saved = Saved::new();

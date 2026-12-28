@@ -3,6 +3,7 @@
 //! Copyright (c) 2008-2011 Octasic Inc. and 2012-2017 Jean-Marc Valin.
 
 use crate::codec::celt::math::{max, min};
+use wmedia_dsp::opus::gemm_accum;
 
 /// The widest layer.
 pub(super) const MAX_NEURONS: usize = 32;
@@ -53,20 +54,6 @@ fn sigmoid(x: f32) -> f32 {
     0.5 + 0.5 * tansig(0.5 * x)
 }
 
-/// Add the product of `x` and the `rows` columns of `weights`, whose rows are `stride` apart,
-/// to `out`.
-///
-/// Each output sums over `x` in order, as libopus's loop over outputs does; looping over `x`
-/// outside makes the outputs independent, so they vectorize.
-pub(super) fn gemm_accum(out: &mut [f32], weights: &[i8], rows: usize, stride: usize, x: &[f32]) {
-    let out = &mut out[..rows];
-    for (j, &x) in x.iter().enumerate() {
-        for (out, &weight) in out.iter_mut().zip(&weights[j * stride..j * stride + rows]) {
-            *out += f32::from(weight) * x;
-        }
-    }
-}
-
 impl Dense {
     /// Evaluate the layer on `input`, writing `neurons` values to `output`.
     pub fn compute(&self, output: &mut [f32], input: &[f32]) {
@@ -75,10 +62,8 @@ impl Dense {
         for (out, &bias) in output.iter_mut().zip(self.bias) {
             *out = f32::from(bias);
         }
-        gemm_accum(output, self.input_weights, n, n, &input[..self.inputs]);
-        for out in output.iter_mut() {
-            *out *= WEIGHTS_SCALE;
-        }
+        gemm_accum(output, self.input_weights, n, &input[..self.inputs]);
+        wmedia_dsp::audio::scale(output, WEIGHTS_SCALE);
         let activation = if self.sigmoid { sigmoid } else { tansig };
         for out in output.iter_mut() {
             *out = activation(*out);
@@ -97,8 +82,13 @@ impl Gru {
             for (out, &bias) in out.iter_mut().zip(&self.bias[offset..offset + n]) {
                 *out = f32::from(bias);
             }
-            gemm_accum(out, &self.input_weights[offset..], n, stride, input);
-            gemm_accum(out, &self.recurrent_weights[offset..], n, stride, recurrent);
+            gemm_accum(&mut out[..n], &self.input_weights[offset..], stride, input);
+            gemm_accum(
+                &mut out[..n],
+                &self.recurrent_weights[offset..],
+                stride,
+                recurrent,
+            );
         };
 
         let mut z = [0.0f32; MAX_NEURONS];
@@ -114,9 +104,8 @@ impl Gru {
         }
 
         let mut tmp = [0.0f32; MAX_NEURONS];
-        for ((tmp, &s), &r) in tmp.iter_mut().zip(state.iter()).zip(&r) {
-            *tmp = s * r;
-        }
+        tmp[..n].copy_from_slice(state);
+        wmedia_dsp::audio::multiply(&mut tmp[..n], &r[..n]);
         let mut h = [0.0f32; MAX_NEURONS];
         gate(2 * n, &tmp[..n], &mut h);
         for ((s, &z), &h) in state.iter_mut().zip(&z).zip(&h) {

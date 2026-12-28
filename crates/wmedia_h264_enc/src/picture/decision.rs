@@ -1203,7 +1203,7 @@ mod tests {
             width: 48.try_into().unwrap(),
             height: 32.try_into().unwrap(),
         };
-        let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
         // Every neighbour can be intra, a recent reference or an older one.
         for mut code in 0..3usize.pow(6) {
             for i in 0..6 {
@@ -1322,7 +1322,7 @@ mod tests {
     #[test]
     fn partition_flow_uses_extended_rows_and_clamps_the_signed_correction() {
         let mut reference =
-            Component::new(16, 16, 16, wmedia_dsp::h264::DspFns::scalar(), [16, 16]);
+            Component::new(16, 16, 16, wmedia_dsp::h264::DspFns::portable(), [16, 16]);
         let flow = crate::tuning::PartitionFlow {
             gain: 8,
             limit: 3,
@@ -1359,12 +1359,12 @@ mod tests {
     }
 
     #[test]
-    fn quadrant_search_matches_scalar_at_motion_and_picture_boundaries() {
+    fn quadrant_search_matches_portable_at_motion_and_picture_boundaries() {
         let size = Video {
             width: 64.try_into().unwrap(),
             height: 64.try_into().unwrap(),
         };
-        let mut pic = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut pic = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
         let mut seed = 7u32;
         let mut sample = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1376,7 +1376,7 @@ mod tests {
                 for dx in -41..=41 {
                     let mv = Mv(dx, (dx * 17) % 41);
                     let src = std::array::from_fn(|_| std::array::from_fn(|_| sample()));
-                    pic.y.dsp = wmedia_dsp::h264::DspFns::scalar();
+                    pic.y.dsp = wmedia_dsp::h264::DspFns::portable();
                     let expected = pic.y.local_vector(&src, pos, i, mv);
                     pic.y.dsp = wmedia_dsp::h264::DspFns::detect();
                     assert_eq!(pic.y.local_vector(&src, pos, i, mv), expected);
@@ -1391,7 +1391,7 @@ mod tests {
             width: 26.try_into().unwrap(),
             height: 26.try_into().unwrap(),
         };
-        let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
         let mut data = [255; 26 * 30];
         for y in 16..26 {
             for x in 16..26 {
@@ -1432,7 +1432,7 @@ mod tests {
             width: 16.try_into().unwrap(),
             height: 16.try_into().unwrap(),
         };
-        let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut picture = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
         let mut trial = LumaTrial::default();
         trial.src.fill([128; 16]);
         let mut policy = crate::tuning::IntraProbe::default();
@@ -1492,7 +1492,7 @@ mod tests {
             width: 96.try_into().unwrap(),
             height: 16.try_into().unwrap(),
         };
-        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let dsp = wmedia_dsp::h264::DspFns::portable();
         let mut older = Picture::new(size, dsp);
         let mut value = 7u32;
         for sample in older.y.pixels.iter_mut() {
@@ -1538,7 +1538,7 @@ mod tests {
             width: 16.try_into().unwrap(),
             height: 16.try_into().unwrap(),
         };
-        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let dsp = wmedia_dsp::h264::DspFns::portable();
         let mut recent = Picture::new(size, dsp);
         recent.y.pixels.fill(98);
         let mut older = Picture::new(size, dsp);
@@ -1607,7 +1607,7 @@ mod tests {
             width: 48.try_into().unwrap(),
             height: 48.try_into().unwrap(),
         };
-        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let dsp = wmedia_dsp::h264::DspFns::portable();
         let mut reference = Picture::new(size, dsp);
         let mut current = Picture::new(size, dsp);
         current.high = true;
@@ -1655,7 +1655,7 @@ mod tests {
             width: 48.try_into().unwrap(),
             height: 48.try_into().unwrap(),
         };
-        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let dsp = wmedia_dsp::h264::DspFns::portable();
         let mut reference = Picture::new(size, dsp);
         let mut current = Picture::new(size, dsp);
         current.high = true;
@@ -1707,7 +1707,7 @@ mod tests {
             width: 96.try_into().unwrap(),
             height: 48.try_into().unwrap(),
         };
-        let dsp = wmedia_dsp::h264::DspFns::scalar();
+        let dsp = wmedia_dsp::h264::DspFns::portable();
         let mut reference = Picture::new(size, dsp);
         let mut current = Picture::new(size, dsp);
         let mut noise = 7u32;
@@ -1762,8 +1762,8 @@ mod tests {
             width: 48.try_into().unwrap(),
             height: 48.try_into().unwrap(),
         };
-        let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
-        let mut current = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+        let mut reference = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
+        let mut current = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
         current.search_policy.strategy = crate::tuning::MotionSearch::Thorough;
         let mut noise = 7u32;
         for v in reference.y.pixels.iter_mut() {
@@ -1830,7 +1830,7 @@ mod tests {
                 assert_eq!(trial.pred, trial.src);
             }
             // Trying the older anchor must bypass cached recent pixels.
-            let mut old = Picture::new(size, wmedia_dsp::h264::DspFns::scalar());
+            let mut old = Picture::new(size, wmedia_dsp::h264::DspFns::portable());
             old.y.pixels.fill(31);
             let alternate = Prediction {
                 index: super::super::motion::Reference::Explicit(1),

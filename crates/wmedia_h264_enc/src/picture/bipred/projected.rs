@@ -134,7 +134,7 @@ fn zero_residual_checks_all_planes_before_committing_a_cropped_prediction() {
         width: 14.try_into().unwrap(),
         height: 12.try_into().unwrap(),
     };
-    for dsp in [DspFns::scalar(), DspFns::detect()] {
+    for dsp in [DspFns::portable(), DspFns::detect()] {
         let mut a = Picture::new(size, dsp);
         let mut b = Picture::new(size, dsp);
         let mut dst = Picture::new(size, dsp);

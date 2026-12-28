@@ -3,19 +3,8 @@ use super::{bands::BANDS, tables::WINDOW};
 use crate::aac::transform::Dct4;
 use std::f64::consts::PI;
 
-/// Complex samples of all bands in one time slot.
-#[derive(Clone, Copy)]
-pub struct Slot {
-    pub re: [f32; BANDS],
-    pub im: [f32; BANDS],
-}
-
-impl Slot {
-    pub const ZERO: Self = Self {
-        re: [0.; BANDS],
-        im: [0.; BANDS],
-    };
-}
+use wmedia_dsp::he_aac as dsp;
+pub(super) use wmedia_dsp::he_aac::Slot;
 
 /// Bands of the analysis.
 pub const LOW_BANDS: usize = 32;
@@ -58,38 +47,23 @@ impl Analysis {
     /// Turn 32 samples into each slot.
     pub fn run(&mut self, input: &[f32], out: &mut [Slot]) {
         // Damaged data can go far beyond full scale, and energies come next.
-        let sane = |v: &f32| v.clamp(-1e9, 1e9);
-        self.samples.extend(input.iter().map(sane));
+        dsp::append_bounded(&mut self.samples, input);
         let mut ranges = self.samples.windows(TAPS * LOW_BANDS).step_by(LOW_BANDS);
         for out in out.chunks_mut(LANES) {
             let mut re = [[0f32; LANES]; LOW_BANDS];
             let mut im = [[0f32; LANES]; LOW_BANDS];
             for (lane, samples) in ranges.by_ref().take(out.len()).enumerate() {
-                let (samples, _) = samples.as_chunks::<{ 2 * LOW_BANDS }>();
-                let ([s0, s1, s2, s3, s4], [w0, w1, w2, w3, w4]) = (samples, &self.window) else {
-                    continue;
-                };
-                let sums: [f32; 2 * LOW_BANDS] = std::array::from_fn(|i| {
-                    s0[i] * w0[i] + s1[i] * w1[i] + s2[i] * w2[i] + s3[i] * w3[i] + s4[i] * w4[i]
-                });
-                for n in 0..LOW_BANDS {
-                    let (a, b) = (sums[2 * LOW_BANDS - 1 - n], sums[n]);
-                    re[n][lane] = a - b;
-                    // A sine transform is a cosine transform of the reversed
-                    // input, with every other sign changed.
-                    im[LOW_BANDS - 1 - n][lane] = a + b;
-                }
+                dsp::analysis_lane(
+                    samples.first_chunk().unwrap(),
+                    &self.window,
+                    lane,
+                    &mut re,
+                    &mut im,
+                );
             }
             self.transform.run_lanes(&mut re);
             self.transform.run_lanes(&mut im);
-            for (k, &(c, s)) in self.twiddles.iter().enumerate() {
-                let sign = if k % 2 == 0 { 1. } else { -1. };
-                for ((out, a), b) in out.iter_mut().zip(re[k]).zip(im[k]) {
-                    let b = b * sign;
-                    out.re[k] = a * c - b * s;
-                    out.im[k] = a * s + b * c;
-                }
-            }
+            dsp::analysis_rotate(out, &re, &im, &self.twiddles);
         }
         self.samples.drain(..input.len());
     }
@@ -146,44 +120,21 @@ impl Synthesis {
         for (block, slots) in blocks.take(SLOTS / LANES) {
             let mut re = [[0f32; LANES]; BANDS];
             let mut im = [[0f32; LANES]; BANDS];
-            for (k, &(c, s)) in self.twiddles.iter().enumerate() {
-                let sign = if k % 2 == 0 { 1. } else { -1. };
-                for (lane, slot) in slots.iter().enumerate() {
-                    let (a, b) = (slot.re[k], slot.im[k]);
-                    re[k][lane] = a * c - b * s;
-                    im[k][lane] = (a * s + b * c) * sign;
-                }
-            }
             let (re, im) = (&mut re[..n], &mut im[..n]);
+            dsp::synthesis_rotate(slots, &self.twiddles, re, im);
             self.transform.run_lanes(re);
             // Here the signs change in the input, so the result is reversed.
             self.transform.run_lanes(im);
             let at = TAPS - 1 + block * LANES;
-            let (early, late) = self.values.split_at_mut(n);
-            let rows = early.iter_mut().zip(late.iter_mut().rev());
-            for ((early, late), (c, s)) in rows.zip(re.iter().zip(im.iter().rev())) {
-                let difference: [f32; LANES] = std::array::from_fn(|i| s[i] - c[i]);
-                let sum: [f32; LANES] = std::array::from_fn(|i| s[i] + c[i]);
-                early[at..at + LANES].copy_from_slice(&difference);
-                late[at..at + LANES].copy_from_slice(&sum);
-            }
+            dsp::synthesis_store(&mut self.values, at, re, im);
         }
         let (early, late) = self.values.split_at(n);
         for (i, (early, late)) in early.iter().zip(late).enumerate() {
             // The window has the start of a slot and the end of the one
             // before in turn.
-            let mut sums = [0f32; SLOTS];
-            for (pair, window) in self.windows[i].iter().enumerate() {
-                let from = TAPS - 1 - 2 * pair;
-                let early: &[f32; SLOTS] = early[from..].first_chunk().expect("all taps are there");
-                let late: &[f32; SLOTS] =
-                    late[from - 1..].first_chunk().expect("all taps are there");
-                for l in 0..SLOTS {
-                    sums[l] += early[l] * window[0] + late[l] * window[1];
-                }
-            }
+            let sums = dsp::synthesis_window(early, late, &self.windows[i], gain);
             for (slot, sum) in out.chunks_exact_mut(n).zip(sums) {
-                slot[i] = sum * gain;
+                slot[i] = sum;
             }
         }
     }

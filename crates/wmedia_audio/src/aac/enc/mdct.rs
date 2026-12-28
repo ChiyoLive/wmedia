@@ -2,6 +2,7 @@
 //!
 //! An N-point transform folds into a DCT-IV of N/2 points.
 use crate::aac::transform::{Dct4, FRAME, SHORT, SHORT_START, Sequence, sine_slope};
+use wmedia_dsp::aac::fold;
 
 /// All transforms of one frame. Windows are sine shaped, which is window
 /// shape 0 in the bitstream.
@@ -62,26 +63,10 @@ fn slope(z: &mut [f32], rise: &[f32], fall: &[f32]) {
     let (left, right) = z.split_at_mut(half);
     let pad = (half - rise.len()) / 2;
     left[..pad].fill(0.);
-    for (v, w) in left[pad..].iter_mut().zip(rise) {
-        *v *= w;
-    }
+    wmedia_dsp::audio::multiply(&mut left[pad..][..rise.len()], rise);
     let pad = (half - fall.len()) / 2;
     right[half - pad..].fill(0.);
-    for (v, w) in right[pad..].iter_mut().zip(fall.iter().rev()) {
-        *v *= w;
-    }
-}
-
-fn fold(z: &[f32], u: &mut [f32]) {
-    let h = z.len() / 4;
-    let (a, rest) = z.split_at(h);
-    let (b, rest) = rest.split_at(h);
-    let (c, d) = rest.split_at(h);
-    let (first, second) = u.split_at_mut(h);
-    for n in 0..h {
-        first[n] = -c[h - 1 - n] - d[n];
-        second[n] = a[n] - b[h - 1 - n];
-    }
+    wmedia_dsp::audio::reversed(&mut right[pad..][..fall.len()], fall);
 }
 
 #[cfg(test)]

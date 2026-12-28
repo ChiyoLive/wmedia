@@ -1,6 +1,8 @@
 # wmedia_h264_enc
 
-A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion search and prediction use AVX2 on supported x86-64 processors and NEON on supported little-endian AArch64 processors, with portable scalar fallback. By default each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
+A pure Rust H.264 encoder for 8-bit progressive YUV420P. Fractional luma motion search and prediction use AVX2 on supported x86-64 processors and NEON on supported little-endian AArch64 processors, with [portable `fearless_simd` kernels](../wmedia_dsp/src/h264/portable/mod.rs) for fallback. By default each accepted frame immediately produces one Annex B access unit. IDRs include SPS and PPS. The stream snapshot carries configuration for late consumers.
+
+The encoder owns quantization matrices, rounding biases, scan order, trellis decisions and mode selection. It calls the [shared DSP kernels](../wmedia_dsp/README.md#h264-coefficient-arithmetic) for DC transforms, coefficient arithmetic and prediction costs. The same kernels handle individual transform blocks and the portable batch quantizer.
 
 ## Default presets
 
@@ -69,6 +71,8 @@ These are the interfaces and builds used for comparison. The benchmark does not 
 ## Buffering and lookahead
 
 `EncodingMode::ZeroLatency` returns every packet at once. `Live` inspects ten future pictures and `Recording` forty. Provide at least 11 or 41 input pool slots respectively. A successful submission retains one frame until its packet is returned. Query `in_flight()` for the current count. When full, drain before retrying. Call `finish` and receive up to `Output::End` even for a short clip.
+
+The [DSP kernels](../wmedia_dsp/README.md#h264-preview-and-chroma-costs) compute preview averages, block differences and correlation sums. The encoder chooses the sampling grid, extends partial cells at visible borders and makes all cut and motion decisions. ZeroLatency High uses only the current and previous inputs for its pan estimate.
 
 Buffered modes compare 32×18 luma previews, histograms and adjacent pictures to distinguish cuts from flashes. A confirmed one-frame flash can use a non-reference P slice. The encoder keeps the preceding reference for the return to the scene and a separate diagnostic reconstruction of the flash. Recording checks for abrupt changes in layout even when the histograms are similar. Reordered Recording CRF with RDO and Live ABR with RDO and `live_transitions` enabled both check temporal correlation on either side of a potential cut and confirm the change on a staggered sampling grid. Two shots can retain a fixed overlay. A large isolated step between two stable sequences can still trigger an IDR if both grids show weak correlation across that step. Dim changes keep the stricter test. These heuristics can still miss cuts or confuse motion with a scene change.
 

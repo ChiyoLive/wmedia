@@ -73,7 +73,7 @@ wmedia 以 **Apache-2.0** 发布，因此：
 
 Cargo workspace 采用 Rust 2024。门面 `wmedia` 默认仅导出 `wmedia_core`，其他部分都通过 [feature](#feature-划分) 启用，例如 `h264_enc`、`mp4_demux`。默认软件实现保持纯 Rust，平台 API 和第三方原生库分别显式启用。任何路径都不链接或捆绑 FFmpeg、x264。
 
-当前已实现核心契约、CPU 帧池、时间换算、支持标量和 NEON 内核的 H.264 编码、[封装与解封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
+当前已实现核心契约、CPU 帧池、时间换算、支持可移植、NEON 和 AVX2 内核的 H.264 编码、[封装与解封装](crates/wmedia_format/README.md)与[性能测试台](crates/wmedia_bench/README.md)。保留 P0 全帧内构造函数。P1 直播路径采用 Constrained Baseline、单 slice、CAVLC、一个短期参考帧、16×16 整像素运动搜索、P_Skip 与环路去块。支持固定 QP、按画面细节调整的初版 CRF 和按标称帧间隔补充预算的 CBR/VBV。预算不足时提高 QP 重试，仍无法容纳时退回输入。没有 HRD 信令或基于实际采集间隔的码率保证。
 
 P2.2 在 `H264Config` 中提供 profile 和 `Tools`。`H264Config::basic` 保留 CAVLC 和整像素基线。Main 和 High 使用 CABAC。亚像素搜索、模式决策和空间 AQ 可以独立启用。单线程标量路径的[实测结果](crates/wmedia_bench/research/video/enc/mac/acceptance.md#before-the-presets)用于评估码率、画质与计算量。[Apple Silicon 对照](crates/wmedia_bench/research/video/enc/mac/kernels.md)使用 High，启用 CABAC、4×4 与 8×8 亮度变换自适应选择和独立行 slice。所有 slice 合计符合 VBV 预算后才提交整帧，无跨帧队列。完整的跨参考帧并行和正式验收仍待完成。
 
@@ -88,10 +88,12 @@ flowchart TD
     facade --> audio["wmedia_audio"]
     facade --> audiofile["wmedia_audio_file"]
     audiofile --> fmt
+    audiofile --> dsp
     audiofile --> audio
     audiofile --> opus["wmedia_opus"]
     audiofile --> vorbis["wmedia_vorbis"]
     vorbis --> dsp
+    opus --> dsp
     fmt --> vorbis
     audiofile --> aac
     audiofile --> core
@@ -133,7 +135,7 @@ flowchart TD
 | `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 和 vorbis 头部 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
 | `wmedia_vorbis` | Vorbis I 包时长、模式、可选的单声道和立体声解码 | core, dsp |
-| `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, format, audio, aac, opus, vorbis |
+| `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, dsp, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC 编解码、可选的 HE-AAC 解码、混成立体声；之后加入重采样 | core, aac, dsp |
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core，dsp（启用编解码时） |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
@@ -302,9 +304,9 @@ High 缓存会话可在 `b_frames` 为 3 时启用 `b_pyramid`。完整组按 P4
 
 ### 5.1 DSP kernel 与运行时分发（`wmedia_dsp`）
 
-P2.3 在[三类素材的采样](crates/wmedia_bench/research/video/enc/mac/kernels.md#which-kernels-matter)中发现，插值和像素读取占开启全部工具时编码采样的 62–80%。编码会话初始化时调用一次 `wmedia_dsp::h264::DspFns::detect()`。小端 AArch64 在支持 NEON 时选用加速实现，其余平台使用 `DspFns::scalar()`。标量表可单独调用，供逐位验证。
+P2.3 在[三类素材的采样](crates/wmedia_bench/research/video/enc/mac/kernels.md#which-kernels-matter)中发现，插值和像素读取占开启全部工具时编码采样的 62–80%。编码会话初始化时调用一次 `wmedia_dsp::h264::DspFns::detect()`。小端 AArch64 在支持 NEON 时选用加速实现，x86-64 可选 AVX2，其他情况使用 `DspFns::portable()`。该表与解码器的 `BlockFns::portable()` 通过[共享基础实现](crates/wmedia_dsp/src/h264/portable/mod.rs)提供回退与逐位验证。基础实现采用编译目标保证可用的向量指令，无须逐块检测。
 
-[首批 NEON 内核](crates/wmedia_bench/research/video/enc/mac/kernels.md#motion-search-and-prediction)处理 4×4 亮度预测和宽度为 16 的全采样、交错采样 SAD。亮度块左上各需 2 个像素、右下各需 3 个像素的滤波余量。余量不足时回退到标量实现，外部平面无须额外填充。对角插值保留第一遍的有符号 16 位结果，第二遍乘加扩展到 32 位，最后才舍入和裁剪。
+[首批 NEON 内核](crates/wmedia_bench/research/video/enc/mac/kernels.md#motion-search-and-prediction)处理 4×4 亮度预测和宽度为 16 的全采样、交错采样 SAD。亮度块左上各需 2 个像素、右下各需 3 个像素的滤波余量。余量不足时回退到可移植实现，外部平面无须额外填充。对角插值保留第一遍的有符号 16 位结果，第二遍乘加扩展到 32 位，最后才舍入和裁剪。
 
 - `Plane8` 借用 `wmedia_core::Plane`，校验宽高、步长和末行长度。当前块只计可见区域，运动补偿使用完整编码参考图像。整数部分必须落在平面内，越界滤波抽头复制边缘像素。
 - `luma_4x4` 和 `chroma_4x4` 分别采用四分之一、八分之一采样间距的绝对坐标。每个分数像素预测块分发一次。整像素复制保留内联路径。
@@ -321,18 +323,37 @@ kernel 清单（第一版）：
 - 去块滤波（亮度/色度，强/弱）
 - 帧内预测（各方向）
 - 方差计算（AQ）
-- 供 `wmedia_scale` 使用的[像素转换](crates/wmedia_dsp/README.md#cpu-pixel-conversion)。AVX2 和小端 NEON 加速 UV 布局变换。转色与滤波使用可移植代码，当前 WebAssembly 构建走标量路径。
-- AAC 与 Vorbis 共用 [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations)。x86-64 上的 AVX2 每次旋转八个复数采样，其他 CPU 使用可移植实现。
-- SILK 和 CELT 共用的 [Opus 音高互相关](crates/wmedia_dsp/README.md#opus-pitch-correlation)。可选的 `opus` 特性通过 `fearless_simd` 选择指令集，并行计算多个延迟值。每个延迟值都保留标量实现的乘法和加法顺序。
+- 供 `wmedia_scale` 使用的[像素转换](crates/wmedia_dsp/README.md#cpu-pixel-conversion)。UV 布局、转色和滤波以 `fearless_simd` 为基础。
+- AAC 与 Vorbis 共用 [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations)。旋转、FFT 与八路并行变换使用 `fearless_simd`。x86-64 保留 AVX2 特化，每次旋转八个复数采样。
+- [音频运算](crates/wmedia_dsp/README.md#audio-kernels)提供混音、加窗、增益与按原顺序累加的乘积。单独启用 `audio` 不会引入编解码器。AAC-LC 通过 `aac` 使用折叠、重叠相加和频谱处理。SILK 和 CELT 通过 `opus` 使用预测、频带处理和 CELT 变换。码流、表格、历史状态与决策由编解码器维护。
+- [HE-AAC](crates/wmedia_dsp/src/he_aac/mod.rs) 在解码器和 DSP 包中都需要同时启用 `aac_dec` 与 `he_aac_dec`。仅构建 AAC-LC 时不编译 QMF、频谱带复制和参数立体声内核。单独启用扩展也不会引入解码器。
+- SILK 和 CELT 共用的 [Opus 音高互相关](crates/wmedia_dsp/README.md#opus-pitch-correlation)。可选的 `opus` 特性通过 `fearless_simd` 选择指令集，并行计算多个延迟值。每个延迟值均按采样顺序分别乘、加，剩余一至三个延迟值用局部标量运算处理。
 
-每个 kernel 必须满足：
+#### 所有包统一使用的 DSP 规则
 
-1. 有一个**标量参考实现**，作为正确性的唯一标准。
-2. 有 AVX2（x86_64）、NEON（aarch64）和 simd128（wasm32）实现。可直接使用 `std::arch`，Opus 也可通过 `fearless_simd` 调用。
-3. 有 **proptest**：随机输入下 SIMD 实现与标量实现**逐位一致**。
-4. 有独立的 micro-benchmark（criterion）。
+适合向量化的 DSP 内核统一以 `fearless_simd` 为基础实现。它负责跨平台运算、无 SIMD 时的回退、平台特化的输出对照和内部性能基准。**不单独维护纯标量实现**，测试目录也不复制一套完整算法。标量和向量代码都可能写错算法。另写一套标量代码不能证明正确性，还要重复维护库已经提供的回退机制。
 
-先全部用 intrinsics。只有 profile 证明必要时，才对个别 kernel 使用 `asm!`。不使用 `portable_simd`（需要 nightly）。
+短输入、不足一个向量的尾部、特殊边界以及存在串行依赖的计算，使用标量代码更简单或更快时可直接使用。这些局部路径属于同一个内核。测试应覆盖每种向量宽度的分界点，分组方式不应改变结果。
+
+1. **独立验证基础实现。** 根据公开标准、官方向量、独立推导的预期值和性质测试验证结果。标准未规定的舍入、边界和采样行为由包的契约确定。覆盖无 SIMD 回退、短输入、尾部、非对齐、裁剪、行跨度和缓冲区边界。不要把待测输出直接作为预期值。
+2. **按平台验证特化。** 在 x86-64、AArch64（含 Apple M 系列）和 wasm32 上验证各自支持的后端。特化实现必须通过同一套测试，并在随机和边界输入上与基础实现逐位一致。对外部参考允许的误差不能用于放宽内部一致性。优先使用 `std::arch`，仅在性能分析证明必要时使用 `asm!`。不用要求 nightly 的 `portable_simd`。
+3. **用性能决定是否保留特化。** 每个内核提供 Criterion 微基准。同机同配置交替测量，并复核端到端表现。以基础实现的中位耗时为分母，特化不能出现可重复的减速。节省不超过 3% 时优先保留维护成本较低的基础实现，超过 3% 至 5% 时复测并评估热点占比和端到端收益，超过 5% 时优先保留有收益的特化。外部验收独立执行，仍须逐点达到适用行业对照吞吐量的 90% 和各产品的质量要求。
+
+#### DSP 模块边界
+
+`wmedia_dsp` 先按编解码标准或共享运算划分模块，再按后端和计算职责拆分。父模块统一导出公开名称。编解码器和转换器负责流状态、调度、格式校验和采样计划，向 DSP 传递数据和参数，无需选择指令集。
+
+| 模块 | 职责 |
+|---|---|
+| `mod.rs`、`types.rs` | 公开导出、共享数据、输入契约和常量 |
+| `dispatch.rs` | 校验内核输入、选择后端、决定通用回退策略、处理各后端共有的尾部 |
+| `portable/` | 用 `fearless_simd` 实现完整的基础内核，不依赖平台特化 |
+| `x86/avx2`、`aarch64/neon`、`wasm/simd128` 等 | 仅实现实测有收益的特化。各自负责指令特有的前置条件和内存安全，unsafe 操作限制在对应后端内 |
+| 模块测试和 `tests/` | 独立预期值、强制回退、跨后端一致性和缓冲区保护检查 |
+
+尽量在创建会话或计划时选择一次后端。大型内核集合从可移植函数表出发，逐项覆盖。若调用方有等价路径，可选批量加速入口可以缺省。分发放在内层循环之外。单一基础内核可以直接调用，小模块可以省略不需要的层次。各后端不相互调用。公共接口、分发和可移植计算使用安全 Rust。
+
+结构调整与算法改动分开进行。替换基础实现或移除特化前，先与上一版对照输出和耗时。首批示例为 [Opus 互相关](crates/wmedia_dsp/src/opus/mod.rs) 和 [Scale 的像素内核](crates/wmedia_dsp/src/pixel/mod.rs)。[H.264 函数表](crates/wmedia_dsp/src/h264/dispatch.rs)在编解码两端共享基础内核。[VP8](crates/wmedia_dsp/src/vp8/mod.rs)、[VP9](crates/wmedia_dsp/src/vp9/mod.rs) 和[文件音频](crates/wmedia_dsp/README.md#file-audio-kernels)也遵循此规则。历史实现没有永久例外。
 
 ### 5.2 内存布局
 
@@ -345,7 +366,7 @@ kernel 清单（第一版）：
 - 安全入口必须检查范围、stride、运算溢出及向量读取边界，或接收已验证的视图。使用 `get_unchecked` 必须证明所有构建下的边界条件，`debug_assert!` 仅作辅助。
 - `unsafe` 集中在 `wmedia_dsp` 和少数编解码器内部模块，每个 `unsafe` 块必须附 `// SAFETY:` 注释。
 - 依赖库（§3.2）自带的 SIMD 和 `unsafe` 不受上一条限制，用一致性测试和损坏数据测试把关。
-- CI 中用 Miri 跑标量路径，用 fuzz（cargo-fuzz）跑解码器和解封装器。
+- 用 Miri 检查可移植回退路径和标量尾部，用 fuzz（cargo-fuzz）跑解码器和解封装器。
 
 ### 5.4 线程模型
 
@@ -631,8 +652,8 @@ enc.request_idr();
 | libaom | BSD-2-Clause | 2026-12 | 用它的测试码流检查 AV1 解码器 |
 | libwebm | BSD-3-Clause | 2026-12 | MKV/WebM 解封装 |
 | nv-codec-headers | MIT（见各头文件） | 13.1.15.0 / 2026-12 | NVENC 接口定义，翻译成 Rust |
-| [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | 移植到 `wmedia_opus` 的 Rust 标量算法和表格 |
-| [fearless_simd](https://github.com/linebender/fearless_simd) | Apache-2.0 OR MIT | 1.4.0 | 按 Apache-2.0 使用，为 Opus 音高互相关提供 SIMD 分发和向量运算 |
+| [kodecs-opus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 0.3.1 | 移植到 `wmedia_opus` 和 [`wmedia_dsp`](crates/wmedia_dsp/NOTICE) 的 Rust 算法和表格 |
+| [fearless_simd](https://github.com/linebender/fearless_simd) | Apache-2.0 OR MIT | 1.4.0 | 按 Apache-2.0 使用，为 DSP 内核提供跨平台向量运算与回退 |
 | libopus（xiph/opus） | BSD-3-Clause | 1.6.1 | Opus 算法和编解码控制的参考源码，另用于互通、速度和音质对照 |
 | `openh264` crate（openh264 绑定） | BSD-2-Clause | 0.9.10 / 2026-11 | 可选 benchmark 对照 |
 | bytes | MIT | 1.12.2 / 2026-11 | `Packet` 的数据载体 |
@@ -733,6 +754,6 @@ P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为�
 
 - Rust edition 2024，MSRV 在第一次发布时确定。[rust-toolchain.toml](rust-toolchain.toml) 为开发和 CI 固定一个稳定的次版本。
 - 命名：crate、模块、文件一律用下划线（`wmedia_h264_enc`）。
-- CI 骨架运行原生 release 测试、wasm 编译、clippy、rustfmt、rustdoc 和 cargo-deny 许可证检查。随实现加入 Miri 标量路径、定期 cargo-fuzz 和浏览器运行测试。
+- CI 骨架运行原生 release 测试、wasm 编译、clippy、rustfmt、rustdoc 和 cargo-deny 许可证检查。随实现加入 Miri 对回退路径和标量尾部的检查、定期 cargo-fuzz 和浏览器运行测试。
 - 性能回归：`wmedia_bench` 在固定机器上运行，PR 中报告 fps 与 BD-rate 变化。解码器和编码器报告相对 FFmpeg 的速度，软件编码器还报告同画质下的码率，并保留每次记录。
 - 文档：每个公开 API 需要 rustdoc；每个 crate 的 README 写明范围与非目标。

@@ -234,7 +234,7 @@ fn mixed_cell_shapes_predict_luma_and_corresponding_chroma() {
         width: 32.try_into().unwrap(),
         height: 16.try_into().unwrap(),
     };
-    let mut r = Picture::new(size, DspFns::scalar());
+    let mut r = Picture::new(size, DspFns::portable());
     for row in r.y.pixels.as_chunks_mut::<32>().0 {
         row[..16].fill(20);
         row[16..].fill(200);
@@ -243,7 +243,7 @@ fn mixed_cell_shapes_predict_luma_and_corresponding_chroma() {
         row[..8].fill(60);
         row[8..].fill(140);
     }
-    let current = Picture::new(size, DspFns::scalar());
+    let current = Picture::new(size, DspFns::portable());
     let v = Mv(64, 0);
     let z = Mv::default();
     let p = Prediction {
@@ -305,7 +305,7 @@ fn fine_search_can_recover_zero_from_a_fractional_neighbour() {
         width: 48.try_into().unwrap(),
         height: 48.try_into().unwrap(),
     };
-    for dsp in [DspFns::scalar(), DspFns::detect()] {
+    for dsp in [DspFns::portable(), DspFns::detect()] {
         let mut r = Picture::new(size, dsp);
         let mut noise = 17u32;
         for v in r.y.pixels.iter_mut() {

@@ -62,8 +62,8 @@ fn native(case: &str, frames: u32, planes: &[Plane<'_>], targets: &mut [PlaneMut
 }
 
 fn run(case: &str, src: Image, dst: Image, backend: &str, frames: u32) {
-    let scalar = backend == "scalar";
-    let ours = scalar || backend == "wmedia";
+    let portable = backend == "portable";
+    let ours = portable || backend == "wmedia";
     let mut input = buffers(src);
     // A flat non-neutral patch isolates matrix, chroma order and alpha from
     // the different reconstruction filters in the two-stage preview paths.
@@ -91,7 +91,7 @@ fn run(case: &str, src: Image, dst: Image, backend: &str, frames: u32) {
         })
         .collect();
     let options = Options {
-        scalar,
+        portable,
         alpha: Alpha::Discard,
         ..Default::default()
     };
@@ -156,7 +156,7 @@ fn run(case: &str, src: Image, dst: Image, backend: &str, frames: u32) {
         src,
         dst,
         Options {
-            scalar: !scalar,
+            portable: !portable,
             ..options
         },
     )
@@ -236,7 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = args.next().ok_or("missing backend")?;
     if !matches!(
         backend.as_str(),
-        "wmedia" | "scalar" | "libyuv" | "candidate"
+        "wmedia" | "portable" | "libyuv" | "candidate"
     ) {
         return Err("unknown backend".into());
     }

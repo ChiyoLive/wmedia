@@ -1,6 +1,7 @@
 //! FLAC subframes, prediction and channel reconstruction (RFC 9639 §9).
 use super::{Error, Result};
 use wmedia_core::{Audio, Packet, PcmBlock};
+use wmedia_dsp::flac::{self, Stereo};
 use wmedia_format::demux::FlacHeader;
 
 const BAD: Error = Error::Damaged("FLAC subframe");
@@ -117,28 +118,14 @@ impl Bits<'_> {
                     }
                 }
                 self.residuals(samples, order)?;
-                // Valid partial sums fit in 33 + 15 + 5 bits. Check each
-                // reconstructed value before it enters the next prediction.
-                let bound = 1i64 << (depth - 1);
-                coefficients[..order].reverse();
-                for i in order..samples.len() {
-                    let prediction = samples[i - order..i]
-                        .iter()
-                        .zip(coefficients.iter())
-                        .map(|(x, c)| x * c)
-                        .sum::<i64>();
-                    samples[i] += prediction >> shift;
-                    if !(-bound..bound).contains(&samples[i]) {
-                        return Err(BAD);
-                    }
+                if !flac::reconstruct(samples, &coefficients[..order], depth, shift as u32) {
+                    return Err(BAD);
                 }
             }
             _ => return Err(BAD),
         }
         if wasted != 0 {
-            for x in samples {
-                *x <<= wasted;
-            }
+            flac::restore_bits(samples, wasted);
         }
         Ok(())
     }
@@ -168,20 +155,15 @@ pub(super) fn decode(p: &Packet<Audio>) -> Result<PcmBlock> {
     }
     if h.assignment >= 8 {
         let (left, right) = values.split_at_mut(count);
-        for (a, b) in left.iter_mut().zip(right) {
-            (*a, *b) = match h.assignment {
-                8 => (*a, *a - *b),
-                9 => (*a + *b, *b),
-                _ => (*a + ((*b + 1) >> 1), *a - (*b >> 1)),
-            };
-        }
+        let mode = match h.assignment {
+            8 => Stereo::LeftSide,
+            9 => Stereo::SideRight,
+            10 => Stereo::MidSide,
+            _ => return Err(BAD),
+        };
+        flac::decode_stereo(left, right, mode);
     }
-    let bound = 1i64 << (h.bits - 1);
-    let scale = 1.0 / (bound as f32);
-    if values.iter().any(|x| !(-bound..bound).contains(x)) {
-        return Err(BAD);
-    }
-    let pcm: Vec<_> = values.into_iter().map(|x| x as f32 * scale).collect();
+    let pcm = flac::normalize(&values, h.bits).ok_or(BAD)?;
     let planes: Vec<_> = pcm.chunks_exact(count).collect();
     PcmBlock::from_planar(media, &planes).ok_or(BAD)
 }

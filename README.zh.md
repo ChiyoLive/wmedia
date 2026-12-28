@@ -117,7 +117,7 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 - **sans-IO**：封装器和解封装器只处理字节，不碰文件和 socket，因此可以同时用于文件、网络流和浏览器。
 - **不绑定运行时**：核心 API 是同步的 send / receive 模型，不依赖 tokio 或任何 async 运行时，但很容易接入 async 代码。
 - **线程池可注入**：编解码器不私自创建全局线程，多个编码器可以共享同一个线程池。
-- **可验证的性能**：每个 SIMD kernel 都有标量参考实现，并测试二者逐位一致；性能和画质由 benchmark 测试台持续跟踪。
+- **可验证的性能**：各包中适合向量化的 DSP 内核统一以 `fearless_simd` 为基础实现。测试套件独立验证正确性，特化路径必须与基础实现逐位一致。评测工具跟踪性能和画质。
 
 更详细的架构与取舍见 [设计文档](DESIGN.zh.md)。
 
@@ -149,7 +149,7 @@ wmedia 的部分实现参考了以下开源项目。感谢所有作者。
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska 和 WebM 元素、数据块与分帧 |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS 同步、节目表、PES 与时间戳 |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers)（NVIDIA、FFmpeg） | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | 翻译成 Rust 的 NVENC 接口声明 |
-| [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 移植的 Opus 标量算法和表格 |
+| [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | 移植到编解码器和 [DSP 内核](crates/wmedia_dsp/NOTICE)的 Opus 算法和表格 |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | 编码器优化的验证方法和屏幕滚动测试的思路 |
 | [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | DSP 分发和前视组织方式的思路 |
 
@@ -167,7 +167,7 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 - 另一部分 CABAC 初始状态来自 libavc。请同样保留[它的 Apache-2.0 声明](crates/wmedia_h264/LICENSE-libavc)。
 - AAC 编码器和解码器包含 libxaac 的数值表和以 Rust 改写的算法。请同样保留[它的 Apache-2.0 声明](crates/wmedia_audio/LICENSE-libxaac)。
 - 分发 DSP crate 时，请保留 [libvpx 声明](crates/wmedia_dsp/LICENSE-libvpx)。
-- 分发音频文件解码器时，请保留 [mp3dec 的 MIT 声明](crates/wmedia_audio_file/LICENSE-mp3dec)。
+- 分发[音频文件解码器](crates/wmedia_audio_file/LICENSE-mp3dec)和 [DSP 合成内核](crates/wmedia_dsp/LICENSE-mp3dec)时，请保留 mp3dec 的 MIT 声明。
 - 分发解封装器时，请保留 [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust)、[matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) 和 [mpeg2](crates/wmedia_format/LICENSE-mpeg2) 的 MIT 声明。
 - NVENC 适配层包含由 nv-codec-headers 翻译的声明。请同样保留[它的 MIT 声明](crates/wmedia_hw/LICENSE-nv-codec-headers)。
 - 分发包含 Opus 编解码内核的二进制文件时，请附上 [BSD-3-Clause 许可](crates/wmedia_opus/LICENSE-Opus)和[来源声明](crates/wmedia_opus/NOTICE)。

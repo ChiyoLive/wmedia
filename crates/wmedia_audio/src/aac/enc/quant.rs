@@ -78,13 +78,6 @@ fn quantize(root: f32, gain: f32) -> i32 {
     ((root * gain + (ROUND - 0.5) + 12_582_912.).to_bits() & 0x3fff) as i32
 }
 
-fn quantize_band(q: &mut [i32], root: &[f32], spec: &[f32], gain: f32) {
-    for ((q, r), x) in q.iter_mut().zip(root).zip(spec) {
-        let v = quantize(*r, gain);
-        *q = if *x < 0. { -v } else { v };
-    }
-}
-
 /// Search state and result for one channel.
 pub struct Channel {
     options: Vec<Options>,
@@ -138,12 +131,8 @@ impl Channel {
             }
             let spec = &spec[band.range()];
             let root = &mut self.root[band.range()];
-            for (r, x) in root.iter_mut().zip(spec) {
-                let x = x.abs();
-                *r = (x * x.sqrt()).sqrt();
-            }
+            let peak = wmedia_dsp::aac::magnitudes(root, spec);
             let root = &*root;
-            let peak = root.iter().fold(0f32, |m, &r| m.max(r));
             o.empty = distortion(super::psy::energy(spec) / band.threshold);
             o.count = 0;
             // The largest scalefactor whose step still rounds up the peak.
@@ -162,12 +151,8 @@ impl Channel {
                 if peak * gain >= MAX_LEVEL as f32 {
                     break;
                 }
-                let mut noise = 0.;
-                for ((q, r), x) in q.iter_mut().zip(root).zip(spec) {
-                    *q = quantize(*r, gain);
-                    let e = x.abs() - power[(*q & 0x1fff) as usize] * step;
-                    noise += e * e;
-                }
+                let noise =
+                    wmedia_dsp::aac::quantize_noise(q, root, spec, gain, ROUND, power, step);
                 let bits = t.lengths.tight(q, quantize(peak, gain));
                 let ratio = noise / band.threshold;
                 o.bits[i] = bits as u16;
@@ -288,7 +273,13 @@ impl Channel {
                 let mut q = [0i32; 288];
                 let q = &mut q[..band.range().len()];
                 let gain = t.gain[usize::from(self.scales[b])];
-                quantize_band(q, &self.root[band.range()], &spec[band.range()], gain);
+                wmedia_dsp::aac::quantize_band(
+                    q,
+                    &self.root[band.range()],
+                    &spec[band.range()],
+                    gain,
+                    ROUND,
+                );
                 let max = q.iter().fold(0, |m, v| m.max(v.abs()));
                 *known = t.lengths.all(q, max);
                 known[0] = bits::UNUSABLE;
@@ -331,7 +322,13 @@ impl Channel {
                 continue;
             }
             let gain = t.gain[usize::from(self.scales[b])];
-            quantize_band(levels, &self.root[band.range()], &spec[band.range()], gain);
+            wmedia_dsp::aac::quantize_band(
+                levels,
+                &self.root[band.range()],
+                &spec[band.range()],
+                gain,
+                ROUND,
+            );
         }
     }
 

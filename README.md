@@ -117,7 +117,7 @@ Writing down what we will not do matters as much as writing down what we will:
 - **sans-IO**: muxers and demuxers deal only in bytes and never touch files or sockets, so the same code works for files, network streams and the browser.
 - **Runtime-agnostic**: the core API is a synchronous send / receive model with no dependency on tokio or any async runtime, yet it fits easily into async code.
 - **Injectable thread pools**: codecs never create global threads of their own; several encoders can share one thread pool.
-- **Verifiable performance**: every SIMD kernel has a scalar reference implementation and is tested to be bit-exact against it; speed and quality are tracked continuously by the benchmark harness.
+- **Verifiable performance**: vectorizable DSP kernels use a common `fearless_simd` base across packages. Independent suites check correctness. Specializations must match the base bit for bit. Benchmarks track speed and quality.
 
 See the [design document](DESIGN.md) for the architecture and trade-offs in detail.
 
@@ -149,7 +149,7 @@ Parts of wmedia are based on or inspired by these open-source projects. Thank yo
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska and WebM elements, blocks and lacing |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS synchronization, tables, PES and timestamps |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) (NVIDIA, FFmpeg) | [MIT](crates/wmedia_hw/LICENSE-nv-codec-headers) | Declarations of the NVENC interface, translated to Rust |
-| [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | Opus scalar algorithms and tables |
+| [kodecs-opus and libopus](crates/wmedia_opus/NOTICE) | BSD-3-Clause | Opus algorithms and tables in the codec and [DSP kernels](crates/wmedia_dsp/NOTICE) |
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | Ideas for verifying encoder optimizations and testing screen scrolling |
 | [rav1e](https://github.com/xiph/rav1e) | BSD-2-Clause | Ideas for organizing DSP dispatch and lookahead |
 
@@ -167,7 +167,7 @@ To keep its licensing clean, wmedia follows a **clean-room** policy:
 - Other CABAC states come from libavc. Include [its Apache-2.0 notice](crates/wmedia_h264/LICENSE-libavc) as well.
 - The AAC encoder and decoder include numeric tables and Rust adaptations from libxaac. Include [its Apache-2.0 notice](crates/wmedia_audio/LICENSE-libxaac) as well.
 - Retain the [DSP libvpx notice](crates/wmedia_dsp/LICENSE-libvpx) when distributing the DSP crate.
-- For audio file decoding, include the [mp3dec MIT notice](crates/wmedia_audio_file/LICENSE-mp3dec).
+- Retain the mp3dec MIT notice in the [audio file decoder](crates/wmedia_audio_file/LICENSE-mp3dec) and the [DSP synthesis kernels](crates/wmedia_dsp/LICENSE-mp3dec).
 - For the container readers, include the MIT notices for [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust), [matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) and [mpeg2](crates/wmedia_format/LICENSE-mpeg2).
 - The NVENC adapter includes declarations translated from nv-codec-headers. Include [its MIT notice](crates/wmedia_hw/LICENSE-nv-codec-headers) as well.
 - For binaries that include the Opus codec, distribute the [BSD-3-Clause terms](crates/wmedia_opus/LICENSE-Opus) and [notices](crates/wmedia_opus/NOTICE) with them.

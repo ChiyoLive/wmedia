@@ -18,18 +18,7 @@ fn predict(src: &Luma16, top: Option<Block>, left: Option<Block>, corner: i32) -
     // the plane. The largest possible SAD is 16*16*255 = 65,280.
     let col = top.map(|t| t.map(|v| v as u8)).unwrap_or([dc; 16]);
     let row = left.map(|l| l.map(|v| v as u8)).unwrap_or([dc; 16]);
-    let sad = |s: &[u8; 16], r: &[u8; 16]| -> u16 {
-        s.iter()
-            .zip(r)
-            .map(|(&a, &b)| u16::from(a.abs_diff(b)))
-            .sum()
-    };
-    let mut costs = [0u16; 3];
-    for (s, h) in src.iter().zip(row) {
-        costs[2] += sad(s, &[dc; 16]);
-        costs[0] += sad(s, &col);
-        costs[1] += sad(s, &[h; 16]);
-    }
+    let costs = wmedia_dsp::h264::intra_sad(src, col, row, dc);
     let mut mode = 2;
     for i in [0, 1] {
         if costs[i] < costs[mode] {
@@ -47,16 +36,7 @@ fn predict(src: &Luma16, top: Option<Block>, left: Option<Block>, corner: i32) -
             ((5 * v + 32) >> 6) as i16
         };
         let (a, b, c) = (16 * (t[15] + l[15]) as i16, slope(t), slope(l));
-        // |b| and |c| <= 717. The unshifted result fits in i16.
-        let mut plane = [[0u8; 16]; 16];
-        let mut cost = 0u16;
-        for (j, (s, dst)) in src.iter().zip(&mut plane).enumerate() {
-            let base = a + c * (j as i16 - 7) + 16;
-            for (i, p) in dst.iter_mut().enumerate() {
-                *p = ((base + b * (i as i16 - 7)) >> 5).clamp(0, 255) as u8;
-            }
-            cost += sad(s, dst);
-        }
+        let (plane, cost) = wmedia_dsp::h264::intra_plane(src, [a, b, c]);
         if cost < costs[mode] {
             return (3, plane);
         }
