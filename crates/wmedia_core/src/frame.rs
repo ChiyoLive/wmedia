@@ -37,6 +37,14 @@ pub struct Plane<'a> {
     pub stride: usize,
 }
 
+/// Exclusive access to a plane starting at its first visible byte.
+pub struct PlaneMut<'a> {
+    /// Writable bytes. The final row may omit padding.
+    pub data: &'a mut [u8],
+    /// Distance in bytes between consecutive rows.
+    pub stride: usize,
+}
+
 /// A plane that shares its bytes, for pixels that do not come from a pool.
 #[derive(Clone)]
 pub struct SharedPlane {
@@ -200,6 +208,22 @@ pub struct FrameMut<'a, P: PixelLayout> {
 }
 
 impl<P: PixelLayout> FrameMut<'_, P> {
+    /// Visible dimensions of the pool slot.
+    pub fn size(&self) -> Video {
+        self.size
+    }
+
+    /// Borrow all disjoint planes together without allocating.
+    pub fn planes_mut(&mut self) -> impl Iterator<Item = PlaneMut<'_>> {
+        Arc::get_mut(self.slot)
+            .into_iter()
+            .flatten()
+            .map(|plane| PlaneMut {
+                data: &mut plane.data,
+                stride: plane.stride,
+            })
+    }
+
     /// Returns a writable plane and its stride in bytes.
     pub fn plane_mut(&mut self, index: usize) -> Option<(&mut [u8], usize)> {
         let plane = Arc::get_mut(self.slot)?.get_mut(index)?;

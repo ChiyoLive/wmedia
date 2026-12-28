@@ -333,6 +333,10 @@ fn an_unknown_track_is_listed_and_the_others_work() {
         let track = &info.tracks[1];
         assert!(matches!(track.description, Description::Unsupported(_)));
         assert_eq!((track.id, track.kind), (2, TrackKind::Audio));
+        assert_eq!(
+            track.codec_tag,
+            Some(wmedia_format::demux::CodecTag::Mp4(*b"abcd"))
+        );
         assert_eq!(track.name.as_deref(), Some("声音"));
         assert!(units.keys().copied().eq([1, 3]));
     }
@@ -342,7 +346,7 @@ fn an_unknown_track_is_listed_and_the_others_work() {
 fn what_is_no_media_file_is_an_error() {
     for (data, error) in [
         (&b""[..], Error::Unsupported("file format")),
-        (b"RIFF\0\0\0\0WAVEfmt ", Error::Unsupported("file format")),
+        (b"RIFF\0\0\0\0WAVEfmt ", Error::Invalid("RIFF size")),
         (b"\0\0\0\x08free", Error::Invalid("missing moov")),
         (b"\0\0\0\x10ftypiso6", Error::Truncated),
     ] {
@@ -351,5 +355,48 @@ fn what_is_no_media_file_is_an_error() {
         assert_eq!(Source::new(&data).next(&mut reader).unwrap_err(), error);
         assert!(reader.info().is_none());
         assert!(reader.seek(at_ms(0)).is_err());
+    }
+}
+
+/// Port the original audio timeline to a 24 kHz core description. Timing
+/// still uses 48 kHz ticks and only the frame routing is under test here.
+#[test]
+fn a_possible_implicit_extension_can_depend_on_the_first_audio_packet() {
+    for kind in [Container::Mp4, Container::FragmentedMp4] {
+        let mut bytes = record(kind, 0, GUEST).patched().to_vec();
+        let esds = bytes.windows(4).position(|w| w == b"esds").unwrap();
+        let asc = esds
+            + bytes[esds..]
+                .windows(3)
+                .position(|w| w == [2, 0x11, 0x90])
+                .unwrap()
+            + 1;
+        bytes[asc..asc + 2].copy_from_slice(&[0x13, 0x10]);
+        let mut reader = MediaReader::new(bytes.len() as u64);
+        let mut source = Source::new(&bytes.into());
+        let info = source.open(&mut reader);
+        let id = info
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio)
+            .unwrap()
+            .id;
+        let first = source
+            .rest(&mut reader)
+            .into_iter()
+            .find(|p| p.track == id)
+            .unwrap();
+        reader
+            .seek(Timestamp {
+                ticks: 7,
+                time_base: TimeBase::new(1, 1).unwrap(),
+            })
+            .unwrap();
+        let after = source
+            .rest(&mut reader)
+            .into_iter()
+            .find(|p| p.track == id)
+            .unwrap();
+        assert_eq!(after.pts == first.pts, cfg!(feature = "he-aac"));
     }
 }

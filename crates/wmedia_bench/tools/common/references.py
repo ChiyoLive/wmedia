@@ -16,6 +16,7 @@ import tempfile
 import corpus
 import process
 
+YUV_DRIVER = Path(__file__).with_name("yuv_reference.cc")
 VPX_DRIVER = Path(__file__).with_name("vpx_reference.c")
 
 
@@ -27,6 +28,9 @@ class Pin:
 
 
 PINS = {
+    "libyuv": Pin("0.0.1991.20261209",
+                  "https://deb.debian.org/debian/pool/main/liby/libyuv/libyuv_0.0.1991.20261209.orig.tar.xz",
+                  "5e8ecc7318701d292da96084392fee951660cd3f5249f29d321e9f46a44de34b"),
     "libopus": Pin("1.6.1", "https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz",
                    "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1"),
     "libvpx": Pin("1.17.0", "https://storage.googleapis.com/downloads.webmproject.org/releases/webm/libvpx-1.17.0.tar.gz",
@@ -49,7 +53,13 @@ def recipe(name):
     host = platform.system()
     if host not in ("Darwin", "Linux", "Windows") or arch not in ("arm64", "x86_64") or sys.byteorder != "little":
         raise ValueError(f"unsupported reference host {host} {arch}")
-    if name == "libopus":
+    if name == "libyuv":
+        product = "yuv_reference" + (".exe" if os.name == "nt" else "")
+        options = ["-DCMAKE_BUILD_TYPE=Release", "-DLIBYUV_DISABLE_JPEG=ON",
+                   "-DCMAKE_CXX_FLAGS=-DLIBYUV_UNLIMITED_BT709"]
+        if host == "Windows":
+            options.extend(["-G", "MinGW Makefiles"])
+    elif name == "libopus":
         product = {"Darwin": "libopus.0.dylib", "Linux": "libopus.so.0", "Windows": "libopus-0.dll"}[host]
         options = ["--enable-shared", "--disable-static", "--disable-doc", "--disable-extra-programs"]
     else:
@@ -69,7 +79,8 @@ def recipe(name):
     # Bump the recipe revision for build changes not captured by these fields. A change
     # to the CLI or the Darwin toolchain must leave an existing Linux comparison intact.
     return dict(revision=1, name=name, source=vars(pin), system=host, arch=arch, product=product, options=options,
-                cflags="-O3 -DNDEBUG", driver=corpus.digest(VPX_DRIVER) if name == "libvpx" else "")
+                cflags="-O3 -DNDEBUG", driver=corpus.digest(YUV_DRIVER) if name == "libyuv" else
+                corpus.digest(VPX_DRIVER) if name == "libvpx" else "")
 
 
 def directory(root, spec):
@@ -92,8 +103,8 @@ def source(root, pin, offline):
     return path
 
 
-def toolchain():
-    compiler = os.environ.get("CC") or "cc"
+def toolchain(cxx=False):
+    compiler = (os.environ.get("CXX") or "c++") if cxx else (os.environ.get("CC") or "cc")
     path = shutil.which(compiler)
     if not path:
         raise ValueError(f"missing native compiler {compiler}")
@@ -105,7 +116,9 @@ def toolchain():
 def features(spec, header):
     enabled = set(re.findall(r"^#define (\w+) 1$", header, re.MULTILINE))
     x86 = spec["arch"] == "x86_64"
-    if spec["name"] == "libopus":
+    if spec["name"] == "libyuv":
+        required = {"HAVE_AVX2" if x86 else "HAVE_NEON"}
+    elif spec["name"] == "libopus":
         required = {"OPUS_X86_MAY_HAVE_AVX2" if x86 else "OPUS_ARM_MAY_HAVE_NEON_INTR"}
     else:
         required = {"HAVE_AVX2" if x86 else "HAVE_NEON", "CONFIG_MULTITHREAD", "CONFIG_VP9_HIGHBITDEPTH",
@@ -117,11 +130,12 @@ def features(spec, header):
 
 def build(folder, spec, tools, archive, output, jobs):
     try:
-        with tarfile.open(archive, "r:gz") as file:
+        with tarfile.open(archive, "r:*") as file:
             file.extractall(folder, filter="data")
     except tarfile.TarError as error:
         raise ValueError(f"invalid reference archive: {error}") from error
-    project = folder / archive.name.removesuffix(".tar.gz")
+    yuv = spec["name"] == "libyuv"
+    project = folder / ("libyuv-" + spec["source"]["version"] if yuv else archive.name.removesuffix(".tar.gz"))
     # Deliberately leave user CFLAGS, LDFLAGS, make overrides and cross toolchains out.
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SystemRoot", "MSYSTEM",
                                         "COMSPEC", "PATHEXT") if k in os.environ}
@@ -134,6 +148,20 @@ def build(folder, spec, tools, archive, output, jobs):
             if done.returncode:
                 log.seek(0)
                 raise ValueError(f"{spec['name']} build failed\n{log.read()[-2000:]}")
+
+    if yuv:
+        env.update(CC=tools["c"]["cc"], CXX=tools["cc"], CXXFLAGS=spec["cflags"])
+        run("cmake", "-S", ".", "-B", "build", *spec["options"])
+        run("cmake", "--build", "build", "--target", "yuv", "--parallel", str(jobs))
+        product = output / spec["product"]
+        run(tools["cc"], "-std=c++17", *spec["cflags"].split(), "-Iinclude", YUV_DRIVER,
+            "build/libyuv.a", "-o", product)
+        header = output / "config.h"
+        header.write_text(subprocess.check_output([product, "features"], text=True, env=env))
+        for notice in ("LICENSE", "PATENTS"):
+            shutil.copyfile(project / notice, output / notice)
+        return dict(recipe=spec, compiler=tools, features=features(spec, header.read_text()),
+                    sha256=corpus.digest(product), config_sha256=corpus.digest(header))
 
     opus = spec["name"] == "libopus"
     run("sh", "./configure", *spec["options"])
@@ -169,7 +197,7 @@ def resolve(name, cache=None):
             raise ValueError("changed recipe or build metadata")
         path = folder / spec["product"]
         corpus.digest(path, manifest["sha256"])
-        header = folder / ("config.h" if name == "libopus" else "vpx_config.h")
+        header = folder / ("vpx_config.h" if name == "libvpx" else "config.h")
         corpus.digest(header, manifest["config_sha256"])
         if features(spec, header.read_text()) != manifest["features"]:
             raise ValueError("changed native features")
@@ -180,6 +208,9 @@ def resolve(name, cache=None):
 
 def sync(name, cache, offline, jobs):
     spec, tools = recipe(name), toolchain()
+    if name == "libyuv":
+        tools = toolchain(cxx=True) | {"c": tools, "cmake": subprocess.check_output(
+            ["cmake", "--version"], text=True).splitlines()[0]}
     parent = directory(cache, spec)
     if (parent / "current").exists():
         try:
@@ -213,7 +244,7 @@ def sync(name, cache, offline, jobs):
 def main(argv, prog, _component):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("action", choices=("sync", "status"))
-    parser.add_argument("libraries", nargs="*", metavar="LIB", help="libopus, libvpx (default both)")
+    parser.add_argument("libraries", nargs="*", metavar="LIB", help="libopus, libvpx, libyuv (default all)")
     parser.add_argument("--root", type=Path, default=root(), help="private reference cache")
     parser.add_argument("--archive-dir", type=Path, help="use verified source archives here, never download")
     parser.add_argument("--jobs", type=int, default=process.available_cpus())
@@ -221,7 +252,7 @@ def main(argv, prog, _component):
     if args.jobs < 1 or args.action == "status" and args.archive_dir:
         parser.error("positive --jobs required, --archive-dir only applies to sync")
     if set(args.libraries) - PINS.keys():
-        parser.error("expected libopus or libvpx")
+        parser.error("expected libopus, libvpx or libyuv")
     cache = args.root.expanduser().resolve()
     offline = args.archive_dir.expanduser().resolve() if args.archive_dir else None
     for name in args.libraries or PINS:

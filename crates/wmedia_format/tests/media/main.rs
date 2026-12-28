@@ -284,3 +284,21 @@ fn sound(first: i64, count: i64) -> Vec<Packet<Audio>> {
         })
         .collect()
 }
+
+#[test]
+fn truncated_audio_signatures_and_original_codec_tags() {
+    use wmedia_format::demux::CodecTag;
+    for sig in [b"RIFF".as_slice(), b"ID3", b"fLaC", b"OggS"] {
+        for n in 1..=sig.len() {
+            let mut file = Source::new(&Bytes::copy_from_slice(&sig[..n]));
+            let mut reader = MediaReader::new(n as u64);
+            assert_eq!(file.next(&mut reader).unwrap_err(), Error::Truncated);
+        }
+    }
+    assert_eq!(CodecTag::Mp4(*b"alac").to_string(), "alac");
+    assert_eq!(
+        CodecTag::Mp4([0, 1, 10, 255]).to_string(),
+        r"\x00\x01\n\xff"
+    );
+    assert_eq!(CodecTag::Wave(7).to_string(), "0x0007");
+}

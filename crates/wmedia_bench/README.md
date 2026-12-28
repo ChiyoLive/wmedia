@@ -2,7 +2,7 @@
 
 Use [bench.py](tools/bench.py) to check correctness, measure performance, compare revisions and evaluate H.264 product requirements. The harness is private. Reference encoders run as external programs. No reference codec is linked into the Rust libraries.
 
-- [Datasets](datasets/README.md) · [中文](datasets/README.zh.md) covers preparing and locking video, audio and encoded streams.
+- [Datasets](datasets/README.md) · [中文](datasets/README.zh.md) covers preparing and locking clips, encoded streams and [complete files](datasets/README.md#complete-files).
 - [Research notes](research/README.md) · [中文](research/README.zh.md) records the experiments and the conclusions.
 - [Product protocol](research/video/enc/protocols/tracks_protocol.md) defines the four H.264 comparisons and the complete pass criteria.
 - [Changelog](CHANGELOG.md) records changes to commands, files and measurement rules.
@@ -25,7 +25,9 @@ Use the `bench` function above for the examples below. The runner verifies the s
 
 | Component | Input | Actions |
 |---|---|---|
-| `references` | `libopus`, `libvpx` or both by default | [`sync`, `status`](#manage-native-references) |
+| `references` | `libopus`, `libvpx`, `libyuv` or all by default | [`sync`, `status`](#manage-native-references) |
+| `file` | [Original files](#file-playback) from `av.file.csv` | `check`, `speed`, `report` |
+| `video scale` | [Generated 1080p patterns](#cpu-pixel-conversion) | `check`, `speed`, `report` |
 | `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
 | `video dec h264` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 | `video dec vp8`, `video dec vp9` | Streams of the format from `av.dec.csv` | `check`, `speed`, `report` |
@@ -40,6 +42,74 @@ Use the `bench` function above for the examples below. The runner verifies the s
 - `speed` checks correctness, then takes the median of three rounds by default. A single control allows `--rounds 1` for a smoke test. [Dual speed comparisons](#dual-speed-comparisons) require complete rotations. Run one job at a time. Linux, macOS and Windows monitor other CPU activity. Linux respects affinity and counts stolen VM time.
 - `quality` measures fidelity and actual bitrate outside speed trials. H.264 product decisions use [separate, fully verified measurements](#compare-against-the-reference-encoders).
 - `report` reads measurements without a media cache. Use `--machine "CPU name"` for a different processor. H.264 curve reports need the Rust driver for BD-rate integration. A regression returns a nonzero status.
+
+## File playback
+
+Use the [complete-file lock](datasets/README.md#complete-files) for content recognition, range reads and individual audio tracks. The `file_audio` example hosts the public reader and file decoder. Prepare inputs explicitly before a run.
+
+```sh
+cargo build --release --locked -p wmedia_bench --example file_audio --features he-aac
+python3 "$B/tools/common/files.py" sync --split dev
+bench file check --split dev --evidence target/file-check
+bench file check --media audio --codec flac --input hires-flac --window 262144
+bench file speed --split dev --media audio --rounds 3 --save
+bench file report --codec flac
+```
+
+- A check validates the selected files, the container, track identity and codec. Probe evidence includes duration precision, original codec tags, unsupported-track reasons and the declared audio clock when known. It checks every selected sound track independently. A video-only input is probe only. It compares the frame count and all f32 bytes of lossless tracks with the locked reference, then replays twice with a larger read window. Lossy sound without a locked reference is identified separately. The sequential output of that run is the local reference for seek structure, positions, format changes, peak and RMS errors. Checks include the first sample, a mid-block position, the last sample, the end and past the end. The generated marker suite covers absolute lossy alignment.
+- Supply an empty directory to `--evidence` to save JSON results and per-phase CSV range traces. The end offsets are exclusive. Supplied bytes include read-ahead and repeated reads. Probe, first PCM, scan and seek phases have separate counters. A zero-byte increment means the last window sufficed. Each isolated operation also reports process peak RSS in MiB and the maximum live heap in bytes on the Rust host thread since startup of that operation, including its prerequisite phases and buffers. Process RSS can include launcher memory.
+- `file/v1/process-audio` compares one complete application invocation per track with a single-thread FFmpeg invocation selecting the same stream ordinal and producing float PCM to the null muxer. Both include launch, discovery, file IO and shutdown. The wmedia sink consumes planar blocks. Neither side writes PCM to disk. The speed multiplier divides the same valid presentation duration by each wall time. For short clips launch can dominate. This end-to-end protocol has no codec throughput gate. The separate Opus and AAC decoder tracks still measure the codecs. Timing uses the shared quiet-host checks and alternating order. A report reads history offline.
+- Repeat `--input` or select an explicit development split. Filters include `--provider`, `--content-id`, `--container`, `--media`, `--codec` and `--tag`. The input SHA-256, stream ordinal, window size and build including HE-AAC support distinguish speed records. No measurement opens a holdout or downloads a missing file.
+
+### Generated file checks
+
+Run both feature configurations on the same revision. Use a fresh evidence directory. The two ISO development vectors need the complete-file cache. The generator uses the FFmpeg executables with libmp3lame, libopus and libvorbis enabled, and writes only temporary fixtures. The library itself needs none of those tools.
+
+```sh
+cargo build --release --locked -p wmedia_bench --example file_audio
+cp target/release/examples/file_audio target/file_audio_lc
+cargo build --release --locked -p wmedia_bench --example file_audio --features he-aac
+python3 "$B/tools/common/files.py" sync --file iso-ps --file iso-sbr
+python3 "$B/tools/file/interop.py" --lc-bin target/file_audio_lc --evidence target/file-interop
+```
+
+- The expected WAVE and FLAC samples come from integer extrema and a fixed sequence converted separately to f32. Forty 1,003-frame passes must deliver 40,120 frames. The 48,013-frame Opus case checks the input-rate hint, one application of gain, pre-skip, end granule and a seek at 24,007.
+- For CBR and VBR MP3, Vorbis, Opus and AAC-LC, independent noise bursts on each channel must peak at lag zero in a ±64-sample search with correlation at least 0.80. Check every valid frame against the source length. An external decode can differ by up to one 1,024-frame block in length. On the common span require relative RMS below 0.001 (Opus 0.02). Compare packet hashes and PCM across an M4A, an MP4 with unsupported video, a cover and an empty edit. Try selecting a second audio track next to ALAC.
+- The MP3 marker cases must deliver exactly 144,113 source frames. Two extra cases end just 13 samples into the last source frame. The required padding can span two packets. FFmpeg 7.1.1 wrote an edit retaining 144,047 frames and the Linux build retained 144,013. Cross-check both against the skip and discard counts reported by ffprobe and the external PCM. The decoder cannot infer the original source length from a rounded edit.
+- Two AAC-LC files isolate perceptual noise substitution (PNS). With PNS off compare waveform RMS as above. With PNS on, different generators produce different samples. Record external RMS, require per-channel energy within 0.5 dB of the external decoder and check all six marker positions. Both inputs must pass the same seek and replay checks. An empty edit must preserve every PCM byte, including the synthesized noise. A separate synthetic one-band test in `wmedia_audio` forces the noise tool independently of the external encoder.
+- For the two ISO vectors, remove the SBR sync extension from a temporary copy without changing any packet and check both builds. Compare positions one output sample either side of the expected 962-frame delay. The sampled relative RMS limit is 0.001 before parametric stereo and 0.10 during it. The existing baseline PS decoder ignores phase differences. Report this separately from seek precision. All generated or ISO test seeks require RMS below 0.00001 against sequential PCM, including at the PS format change. Replacing just the first access unit in the implicit copy with LC silence also tests delayed detection. Check the samples on both sides of the rate change with timestamps in the active clock. These tolerances apply to these inputs only.
+- Three-minute MP3 inputs isolate direct access and an explicit scan. The damage cases check the error class and whether a valid prefix has been delivered. CSV traces and JSON contain no PCM.
+
+## CPU pixel conversion
+
+```sh
+cargo build --release --locked -p wmedia_bench --example scale_cpu
+bench video scale check --input rgba-i420 --input nv12-rgba --input i420-nv12 --input nv12-i420
+bench video scale speed --input rgba-i420 --input nv12-rgba --input i420-nv12 --input nv12-i420
+```
+
+The [generator](examples/scale_cpu.rs) uses 1920×1080 full-range RGBA and BT.709 limited YUV, NV12 strides of 2048 and no trailing padding on the last row. Each run checks padding and compares visible bytes with the independent run of the other wmedia backend. The default scalar comparison retains the v1 protocol. Wmedia must match exactly and have zero allocations in three warm calls. See the [public API tests](../wmedia_scale/tests/conversion.rs) for independent checks.
+
+For a native control and optional, bench-only Rust candidates, run the following from the workspace root. Omit both `--features scale-candidates` and `--candidates` for the libyuv pair alone.
+
+```sh
+bench references sync libyuv
+cargo build --release --locked -p wmedia_bench --example scale_cpu --features scale-candidates
+bench video scale check --reference libyuv --candidates --input rgba-i420 --input i420-half --input nv12-rgba --input i420-nv12 --input nv12-i420
+bench video scale speed --reference libyuv --candidates --rounds 6 --frames 60 --input rgba-i420 --input i420-half --input nv12-rgba --input i420-nv12 --input nv12-i420 --csv scale.csv
+bench video scale report --reference libyuv --candidates --results scale.csv
+```
+
+| Input | Native control | Rust candidate |
+|---|---|---|
+| `rgba-i420` | `ARGBToI420Matrix` with ABGR register order and H709 coefficients | `yuv` Balanced, discard alpha |
+| `i420-half` | Bilinear `I420Scale` to 960×540 | `pic-scale` Bilinear, reusable plane plans and scratch |
+| `nv12-rgba` | Bilinear `NV12Scale` to 640×360, then matrix conversion | `pic-scale` luma and UV plans followed by `yuv` Balanced |
+| `i420-nv12`, `nv12-i420` | Direct layout conversion, exact bytes required | None |
+
+The [private driver](tools/common/yuv_reference.cc) receives the same planes through pipes. Only the library calls are timed. Setup, IPC, warm-up, output checks and allocation counting are outside that interval. Each implementation runs on one thread. Two sides alternate and three rotate in groups of three under the load guard. Report the median of each metric and divide median throughput by libyuv throughput. The protocol includes the native build ID and candidate versions. Candidate runs have a separate history selection. `--csv` writes a new local file even from a working snapshot. `--save` still requires a clean commit.
+
+Rust workspace bytes are peak setup allocations excluding caller buffers. A dash means unmeasured, including native allocations. Errors are absolute differences in visible byte codes against wmedia scalar, including alpha. `check` validates the harness and reports candidate incompatibilities. A flat asymmetric color checks UV order independently of filtering. The stride probe compares identical RGBA input with and without last-row padding. `--require-target` on speed rejects a stride mismatch, warm Rust allocation, incompatible sampling, error above one code or any throughput below 90%. The two-stage preview changes chroma placement and intermediate rounding, so its timing is diagnostic only. A speed label alone never qualifies a dependency. See the [results and limitations](research/video/scale/README.md).
 
 ## Keep a history
 
@@ -75,6 +145,7 @@ The [project rules](../../DESIGN.md#2-license-and-intellectual-property-constrai
 
 | Component | What the speed comparison times |
 |---|---|
+| [CPU pixels](#cpu-pixel-conversion) | Pinned libyuv, with optional Rust candidates. Scalar checks remain available. |
 | [Opus](#follow-the-opus-codec) | Both direct libopus calls and FFmpeg's libopus codec thread. The wrapper may use a different library build. |
 | AAC-LC and optional HE-AAC decoding | FFmpeg's native AAC decoder thread. AAC-LC encoding uses FFmpeg's elapsed time with startup removed. |
 | [VP8 and VP9 software decoding](#follow-the-decoders) | Both direct libvpx calls and FFmpeg's built-in `vp8` or `vp9` decoder. |
@@ -86,18 +157,18 @@ Input preparation, probing, independent decoding and quality scoring can also re
 
 ## Manage native references
 
-Run setup on each measurement host. Use Python 3.14, a native C compiler, a POSIX shell, make and curl. Install NASM or Yasm for x86-64 libvpx. Use macOS 11 or later for libvpx and a native arm64 shell on Apple Silicon. On Windows use a MinGW-w64 environment with its shell and build tools on PATH. Set `CC` to a compiler executable if needed.
+Run setup on each measurement host. Use Python 3.14, a native C compiler, a POSIX shell, make and curl. Install NASM or Yasm for x86-64 libvpx. For libyuv use CMake 3.16+ and a C++17 compiler (optionally set `CXX`). Use macOS 11 or later for libvpx and a native arm64 shell on Apple Silicon. On Windows use a MinGW-w64 environment with its shell and build tools on PATH. Set `CC` to a compiler executable if needed.
 
 ```sh
-bench references sync                      # both libraries
+bench references sync                      # all three libraries
 bench references sync libvpx --jobs 4      # or just one
 bench references status                    # offline check
 bench references sync --archive-dir /path/to/archives
 ```
 
-The [manager](tools/common/references.py) pins [opus-1.6.1.tar.gz](https://www.opus-codec.org/release/stable/2026/01/14/libopus-1_6_1.html) and [libvpx-1.17.0.tar.gz](https://storage.googleapis.com/downloads.webmproject.org/releases/webm/libvpx-1.17.0.tar.gz) by SHA-256. It verifies a source before extraction, including when `--archive-dir` supplies both files offline. The default cache is `~/.cache/wmedia/references`. Use `WMEDIA_REFERENCE_DIR` for all commands, or `--root` on `references` only. The media cache is independent.
+The [manager](tools/common/references.py) pins [libyuv 1991](https://deb.debian.org/debian/pool/main/liby/libyuv/libyuv_0.0.1991.20261209.orig.tar.xz), [opus-1.6.1.tar.gz](https://www.opus-codec.org/release/stable/2026/01/14/libopus-1_6_1.html) and [libvpx-1.17.0.tar.gz](https://storage.googleapis.com/downloads.webmproject.org/releases/webm/libvpx-1.17.0.tar.gz) by SHA-256. It verifies a source before extraction, including when `--archive-dir` supplies the requested files offline. The default cache is `~/.cache/wmedia/references`. Use `WMEDIA_REFERENCE_DIR` for all commands, or `--root` on `references` only. The media cache is independent.
 
-Each host builds optimized native code with the upstream configure scripts. Setup checks for AVX2 on x86-64 or NEON on Arm and requires both decoders, threading and VP9 high bit depth in libvpx. The Opus example loads the verified shared library by absolute path. A separate program compiled with libvpx's own headers links its static library. Neither library enters the product or the Cargo dependency graph. Nothing is installed system-wide.
+Each host builds Opus and VPX with their configure scripts. For libyuv, CMake builds the static Release library without JPEG. `LIBYUV_UNLIMITED_BT709` keeps the blue coefficient at 135/64 instead of clipping it to 128/64. The standalone timer verifies AVX2 or NEON at build time and on the host. Setup checks for AVX2 on x86-64 or NEON on Arm and requires both decoders, threading and VP9 high bit depth in libvpx. The Opus example loads the verified shared library by absolute path. A separate program compiled with libvpx's own headers links its static library. None of the native libraries enter the product or the Cargo dependency graph. Nothing is installed system-wide.
 
 The build directory contains `build.json`, the configuration header, notices, a build log and the library or executable. The identity covers the source digest, OS, architecture, compiler, recipe, native driver, configuration and artifact digests. A repeat sync reuses a matching build. A failed build leaves the previous selection intact. `status` and `speed` check the selected files without downloading or compiling. After changing a pin, review the license and rebuild, recheck output and establish a fresh baseline. Keep the build metadata with the results.
 

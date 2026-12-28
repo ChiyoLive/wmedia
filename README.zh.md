@@ -10,6 +10,8 @@ wmedia 是一套 Rust 原生的音视频处理生态，以 [Apache-2.0](LICENSE)
 
 [容器读取](crates/wmedia_format/README.md#read-a-container)已支持 MP4、fMP4、QuickTime MOV、MKV、带透明通道的 WebM、MPEG-TS 和 FLV。[`MediaReader`](crates/wmedia_format/README.md#open-a-file) 可打开其中任何一种文件，报告时长和轨道，并支持跳转。应用提供指定范围的字节或连续数据块，解封装器返回带时间戳和流描述的压缩包。启用 `format` 特性即可使用 `wmedia::format::demux`。
 
+[音频文件导入](crates/wmedia_audio_file/README.md)通过 `audio_file` 特性提供。独立音频和视频文件内的音轨共用探测、选轨、定位和解码接口，返回已裁剪的分平面 PCM。支持 WAV、FLAC、MP3、Ogg Opus 和 Vorbis、M4A/MP4 或 MKV 内的 AAC，以及 MKV 或 WebM 内的 Opus。参见[文件播放](crates/wmedia/examples/audio_file.rs)和 [CPU 视频帧转换](crates/wmedia/examples/scale.rs)示例。
+
 P1 已提供[纯 Rust H.264 直播编码器](crates/wmedia_h264_enc/README.md)、[核心类型](crates/wmedia_core/README.md)和 [fMP4、MP4、FLV 录制](crates/wmedia_format/README.md)。[测试台](crates/wmedia_bench/README.md)分别测量全帧内和帧间编码。
 
 P2.2 增加可选的 Main Profile CABAC、四分之一像素运动估计、宏块模式决策和方差 AQ。默认仍为 CAVLC。[真实素材对照](crates/wmedia_bench/research/video/enc/mac/acceptance.md#before-the-presets)显示压缩效率已有改善，当前标量路径尚未达到 1080p60 直播目标。
@@ -81,8 +83,8 @@ Apple M1 使用 `mac-dev4` 预设时，Live 有 37/39 段、Recording 有 36/39 
 | 能力 | 内容 |
 |---|---|
 | 视频解码 | 纯 Rust 软件解码器：H.264（与编码器共享 SIMD kernel）、VP8 和 VP9（含透明通道） |
-| 封装 / 解封装 | 写入 MP4、fMP4 和 FLV，读取 MP4、fMP4、MOV、MKV、WebM、MPEG-TS 和 FLV。IO 由应用负责。 |
-| 像素处理 | yuv420p / nv12 / bgra / rgba 之间的转换与缩放 |
+| 封装 / 解封装 | 写入 MP4、fMP4 和 FLV，读取 MP4/M4A、fMP4、MOV、MKV、WebM、MPEG-TS、FLV、WAVE、FLAC、MP3 和单逻辑流 Ogg。IO 由应用负责。 |
+| 像素处理 | 在调用方缓冲区或帧池中完成 YUV420P、NV12、BGRA、RGBA 之间的 [CPU 转换和缩放](crates/wmedia_scale/README.md)，并将 YUY2、YUVA420P 转为 RGBA 或 BGRA |
 | 音频 | 重采样；Opus 编解码；纯 Rust 的 AAC-LC 编解码；通过 `he-aac` 可选启用 [HE-AAC 解码](crates/wmedia_audio/README.md#decode-aac) |
 | 硬件加速 | NVENC 编码，D3D12 和 D3D11 解码 H.264、HEVC、VP9、AV1（Windows）、VideoToolbox（macOS）、WebCodecs（浏览器） |
 
@@ -140,6 +142,7 @@ wmedia 的部分实现参考了以下开源项目。感谢所有作者。
 | [libavc](https://android.googlesource.com/platform/external/libavc)（Ittiam、Android 开源项目） | [Apache-2.0](crates/wmedia_h264/LICENSE-libavc) | P 和 B 切片的 CABAC 初始状态 |
 | [libxaac](https://github.com/ittiam-systems/libxaac)（Ittiam、Android 开源项目） | [Apache-2.0](crates/wmedia_audio/LICENSE-libxaac) | AAC 数值表；用 Rust 改写的心理声学模型和 HE-AAC 工具 |
 | [libvpx](https://chromium.googlesource.com/webm/libvpx) (WebM Project) | [BSD-3-Clause](crates/wmedia_vpx_dec/LICENSE-libvpx) | VP8 和 VP9 的表、变换、环路滤波和解码流程，用 Rust 重写 |
+| [mp3dec](https://github.com/raphlinus/mp3dec) | [MIT](crates/wmedia_audio_file/LICENSE-mp3dec) | MP3 解码表、比特读取、变换和合成 |
 | [mp4-rust](https://github.com/alfg/mp4-rust) | [MIT](crates/wmedia_format/LICENSE-mp4-rust) | MP4 box、样本表和分片解析 |
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | [MIT](crates/wmedia_format/LICENSE-matroska-demuxer) | Matroska 和 WebM 元素、数据块与分帧 |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | [MIT](crates/wmedia_format/LICENSE-mpeg2) | MPEG-TS 同步、节目表、PES 与时间戳 |
@@ -161,6 +164,8 @@ wmedia 以 [Apache-2.0](LICENSE) 许可证发布。除非你另有明确声明�
 - H.264 相关 crate 包含 OpenH264 的 CABAC 数值表，编码器还包含以 Rust 改写的运动搜索逻辑。分发源码或二进制时，请一并保留 [Cisco 的 BSD-2-Clause 版权声明、条款和免责声明](crates/wmedia_h264/LICENSE-OpenH264)。
 - 另一部分 CABAC 初始状态来自 libavc。请同样保留[它的 Apache-2.0 声明](crates/wmedia_h264/LICENSE-libavc)。
 - AAC 编码器和解码器包含 libxaac 的数值表和以 Rust 改写的算法。请同样保留[它的 Apache-2.0 声明](crates/wmedia_audio/LICENSE-libxaac)。
+- 分发 DSP crate 时，请保留 [libvpx 声明](crates/wmedia_dsp/LICENSE-libvpx)。
+- 分发音频文件解码器时，请保留 [mp3dec 的 MIT 声明](crates/wmedia_audio_file/LICENSE-mp3dec)。
 - 分发解封装器时，请保留 [mp4-rust](crates/wmedia_format/LICENSE-mp4-rust)、[matroska-demuxer](crates/wmedia_format/LICENSE-matroska-demuxer) 和 [mpeg2](crates/wmedia_format/LICENSE-mpeg2) 的 MIT 声明。
 - NVENC 适配层包含由 nv-codec-headers 翻译的声明。请同样保留[它的 MIT 声明](crates/wmedia_hw/LICENSE-nv-codec-headers)。
 - 分发包含 Opus 编解码内核的二进制文件时，请附上 [BSD-3-Clause 许可](crates/wmedia_opus/LICENSE-Opus)和[来源声明](crates/wmedia_opus/NOTICE)。

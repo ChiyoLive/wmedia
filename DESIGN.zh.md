@@ -10,9 +10,9 @@
 
 wmedia 是一套纯 Rust 的音视频处理生态，目标是在 Rust 生态内闭环地提供 FFmpeg 级别的能力：编解码、封装/解封装、像素与音频处理、平台硬件加速。
 
-wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据，以 `chiyocast_universal` 的原生端和浏览器端为首个真实应用参考。`chiyocast_desktop` 提供历史用例和回归测试。wmedia 发布与 ChiyoCast 完全移除 FFmpeg 独立验收。
+wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据。原生应用和浏览器应用均可通过公开接口验证集成效果。
 
-**生态验收标准**是第三方能在独立 crate 中实现编解码器，在 wmedia 生态内仅依赖 `wmedia_core`，通过公开接口接入支持相应格式的组件。新格式的容器映射可以单独实现。库不依赖 ChiyoCast 的工程模型、时钟、网络或渲染器。
+**生态验收标准**是第三方能在独立 crate 中实现编解码器，在 wmedia 生态内仅依赖 `wmedia_core`，通过公开接口接入支持相应格式的组件。新格式的容器映射可以单独实现。库不依赖宿主应用的工程模型、时钟、网络或渲染器。
 
 ### 1.1 第一版的核心交付物
 
@@ -86,6 +86,15 @@ flowchart TD
     facade --> scale["wmedia_scale"]
     facade --> fmt["wmedia_format"]
     facade --> audio["wmedia_audio"]
+    facade --> audiofile["wmedia_audio_file"]
+    audiofile --> fmt
+    audiofile --> audio
+    audiofile --> opus["wmedia_opus"]
+    audiofile --> vorbis["wmedia_vorbis"]
+    vorbis --> dsp
+    fmt --> vorbis
+    audiofile --> aac
+    audiofile --> core
     facade --> back["wmedia_hw"]
     enc --> syntax["wmedia_h264"]
     enc --> dsp["wmedia_dsp"]
@@ -121,13 +130,15 @@ flowchart TD
 | `wmedia_av1` | AV1 码流读取：OBU、`av1C`、序列头和图像头、tile、胶片颗粒参数、参考帧管理，以及除真正解码图像之外的整个解码流程 | core, h264 |
 | `wmedia_vpx_dec` | VP8 和 VP9 软件解码器，支持 4:2:0，VP9 另支持 10 位，并用第二条码流解出透明度 | core, dsp, vp9 |
 | `wmedia_aac` | AAC 流描述：AudioSpecificConfig、profile、声道布局、`esds` 字节，以及编码、解码和容器共用的 codec 类型 | core |
-| `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 头部 |
+| `wmedia_format` | sans-IO 容器和各实例独立的格式映射，支持范围见 §7.2 | core、aac、av1、h264、h265、vp9、opus 和 vorbis 头部 |
 | `wmedia_scale` | 像素格式转换与缩放 | core, dsp |
+| `wmedia_vorbis` | Vorbis I 包时长、模式、可选的单声道和立体声解码 | core, dsp |
+| `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC 编解码、可选的 HE-AAC 解码、混成立体声；之后加入重采样 | core, aac, dsp |
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core，dsp（开启 `codec` 时） |
 | `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
-| `wmedia_bench` | 对比 OpenH264、x264、FFmpeg、libopus 和 libvpx 的性能、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, opus, format |
+| `wmedia_bench` | 对比 OpenH264、x264、FFmpeg、libopus 和 libvpx 的性能、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, audio_file, opus, format, scale |
 
 Opus 编解码和 VP8、VP9 软件解码采用[双基准测速](crates/wmedia_bench/README.md#dual-speed-comparisons)。同一台机器上，每个输入和配置的吞吐量中位数都要分别达到原生库和 FFmpeg 的 90%。少一侧对照就记为不完整。测试台在独立缓存中构建锁定版本的原生库，通过独立进程运行对照。产品 crate 不依赖这些对照实现。
 
@@ -296,8 +307,8 @@ kernel 清单（第一版）：
 - 去块滤波（亮度/色度，强/弱）
 - 帧内预测（各方向）
 - 方差计算（AQ）
-- 像素格式转换（供 `wmedia_scale` 使用）
-- AAC 编解码共用的 DCT-IV 前后旋转。x86-64 上的 AVX2 每次处理八个复数采样，其他 CPU 使用可移植实现。
+- 供 `wmedia_scale` 使用的[像素转换](crates/wmedia_dsp/README.md#cpu-pixel-conversion)。AVX2 和小端 NEON 加速 UV 布局变换。转色与滤波使用可移植代码，当前 WebAssembly 构建走标量路径。
+- AAC 与 Vorbis 共用 [DCT-IV](crates/wmedia_dsp/README.md#dct-iv-rotations)。x86-64 上的 AVX2 每次旋转八个复数采样，其他 CPU 使用可移植实现。
 - SILK 和 CELT 共用的 [Opus 音高互相关](crates/wmedia_dsp/README.md#opus-pitch-correlation)。可选的 `opus` 特性通过 `fearless_simd` 选择指令集，并行计算多个延迟值。每个延迟值都保留标量实现的乘法和加法顺序。
 
 每个 kernel 必须满足：
@@ -328,7 +339,7 @@ kernel 清单（第一版）：
 
 H.264 解码器通过 `H264DecoderConfig` 接收同样的 `Threads`。每帧是一个任务，逐行完成解析、重建和去块，并公布已完成的行。如果任务需要另一帧尚未完成的行，它会挂在那一帧上，等这些行就绪后重新调度，因此不会阻塞线程池中的线程。这种边写边读的缓冲区是该 crate 中唯一的 `unsafe` 代码。输出与线程池无关。
 
-- 编码器、解码器不自行创建全局线程池。线程池可以**从外部注入**（例如共享一个 rayon 池），避免 chiyocast 中多个编码器各开一组线程、互相争抢 CPU。
+- 编码器、解码器不自行创建全局线程池。应用可**提供共享线程池**（例如 rayon 池），减少并发会话之间的 CPU 争用。
 - 无外部池时允许单线程执行，或使用有上限且生命周期明确的会话池。固定尺寸与池容量下，预热后分别测量像素、共享句柄、压缩包和整条链路的分配与复制量。帧池复用不等于整条链路零分配。
 - stable 单线程 wasm 是基础构建。多线程作为可选独立产物，另测 `wasm-bindgen-rayon` 的工具链、共享内存与页面隔离要求。宿主负责选择产物，缺少共享内存时单线程仍可用。
 
@@ -488,7 +499,7 @@ enc.request_idr();
 
 存储和传输由应用负责。本地文件、网络流与浏览器范围请求可复用同一套[读取接口](crates/wmedia_format/README.md#read-a-container)。
 
-- `MediaReader` 是读取文件的接口。它识别全部五种容器，报告文件内容，并用同一种方式跳转。调用方按请求提供字节范围，不会读取不需要的数据。
+- `MediaReader` 是读取文件的接口。它按内容识别视频容器和独立音频文件，报告文件内容，并用同一种方式跳转。调用方按请求提供字节范围，不会读取不需要的数据。
 - 各容器的读取器也可以单独使用，用于 SRT 这类没有大小、没有结尾的直播输入。
 - `Mp4Demuxer::poll` 请求绝对字节范围。应用可以跳过媒体数据寻找索引，预读并复用窗口，也可以在普通 MP4 和 MOV 中定位。`read` 接收完整的内存文件。
 - `MatroskaDemuxer`、`MpegTsDemuxer` 和 `FlvDemuxer` 用 `push` 接收连续数据块，用 `finish` 排空。Matroska 可根据已收到的 Cues 返回新的起读位置，TS 会报告节目变化和丢包。FLV 交付前校验每个标签，音视频共用毫秒时钟。
@@ -508,6 +519,9 @@ enc.request_idr();
 | 格式 | mux | demux | 用途 |
 |---|---|---|---|
 | fMP4 | ✅ | ✅ | **录制默认格式** |
+| WAVE、原生 FLAC、MP3 | — | ✅ | 文件读端导入独立音频 |
+| Ogg | — | ✅ | 单条 Opus 或 Vorbis 逻辑流 |
+| M4A | — | ✅ | 使用 MP4 读端导入 AAC |
 | MP4 / MOV | 仅 MP4 | ✅ | MP4 多音轨录制、MP4 和 MOV 导入 |
 | FLV | ✅ | ✅ | 文件导入和 RTMP 推流 |
 | H.264 Annex B 裸流 | ✅ | ✅ | 调试、测试 |
@@ -539,10 +553,12 @@ enc.request_idr();
 
 ### 8.1 `wmedia_scale`
 
-- 第一版：yuv420p / nv12 / bgra / rgba 之间的转换，BT.601 / BT.709，full / limited range；双线性和 bicubic 缩放。
-- kernel 放在 `wmedia_dsp`。可以参考或依赖 `yuvutils-rs`（BSD-3-Clause OR Apache-2.0）、`fast_image_resize`（MIT OR Apache-2.0）。
+- [CPU 转换](crates/wmedia_scale/README.md)覆盖 YUV420P、NV12、BGRA、RGBA 互转，也能将 YUY2 和 YUVA420P 转为打包 RGB。支持 BT.601、BT.709 和 BT.2020 非恒定亮度矩阵，全范围和有限范围。双线性和双三次缩放均可借用平面并复用转换计划。摄像头的 YUY2 布局不进入硬件能力列表。
+- 转换内核放在 `wmedia_dsp`。按 §3.2 评估 `yuv`、`pic-scale` 和 `fast_image_resize`。前两者只在[测试台实验](crates/wmedia_bench/research/video/scale/README.zh.md)中启用。libyuv 仅作为独立的原生对照。
 
 ### 8.2 `wmedia_audio`
+
+文件播放另由 [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) 接收单条选定音轨的样本，在实际输出时钟上统一处理预卷、编解码延迟、编辑区间和跳转裁剪。返回的 PCM 可直接交给宿主，宿主管理重采样和循环。
 
 - 重采样：参考或依赖 `rubato`。
 - `wmedia_opus` 使用安全 Rust 实现 core 的会话接口。默认的 `codec` 特性开启编解码器。关闭后仍可解析包头和拆组包。
@@ -579,6 +595,7 @@ enc.request_idr();
 | [rusty_h264](https://github.com/remade-with-rust/rusty_h264) | BSD-2-Clause | [0.17.4](https://github.com/remade-with-rust/rusty_h264/pull/40) | [编码器优化验证方法](https://github.com/remade-with-rust/rusty_h264/blob/main/CHANGELOG.md)、[屏幕滚动回归测试](https://github.com/remade-with-rust/rusty_h264/commit/48405e5220eb988397bb1a3ec60c0d8c82583a58) |
 | less-avc | MIT OR Apache-2.0 | 0.1.6 / 2026-12 | 纯 Rust H.264 码流写入入门参考 |
 | h264-reader | MIT OR Apache-2.0 | 0.10.0 / 2026-12 | 推送式 NAL / SPS / PPS 解析器的 API 设计 |
+| [mp3dec](https://github.com/raphlinus/mp3dec/tree/cdaaedc5ddff3304b340ef2f16914cc948f32edd/src) | MIT | 0.1.0 | 为[文件播放](crates/wmedia_audio_file/README.md#source-and-notices)移植 Layer III 表、变换与合成 |
 | [mp4-rust](https://github.com/alfg/mp4-rust) | MIT | 移植版本 0.14.0 | MP4 box、样本表和分片解析（MIT） |
 | [matroska-demuxer](https://github.com/hasenbanck/matroska-demuxer) | Zlib OR MIT OR Apache-2.0 | 移植版本 0.8.3 | Matroska 和 WebM 元素、数据块与分帧（MIT） |
 | [mpeg2](https://github.com/Streetblock/mpeg2-rs) | MIT OR Apache-2.0 | 移植版本 0.1.0 | MPEG-TS 同步、节目表、PES 与时间戳（MIT） |
@@ -589,7 +606,8 @@ enc.request_idr();
 | GStreamer 核心 | LGPL-2.1-or-later | — | **仅设计**：caps 协商、buffer pool、GPU 内存抽象 |
 | gst-plugins-rs / gstreamer-rs 绑定 | MPL-2.0 OR Apache-2.0 OR MIT（三选一） | 0.25.4 / 2026-09 | Rust 侧插件的写法；可选 Apache-2.0 授权使用 |
 | cros-codecs | BSD-3-Clause | 0.0.6 / 2025-06 | 硬件编解码后端的分层设计、H.264 解析器 |
-| yuvutils-rs | BSD-3-Clause OR Apache-2.0 | 0.8.3 / 2025-04 | SIMD YUV ↔ RGB 转换 |
+| pic-scale | BSD-3-Clause OR Apache-2.0 | 0.7.18 / 2026-12 | SIMD 缩放 |
+| yuv (yuvutils-rs) | BSD-3-Clause OR Apache-2.0 | 0.8.23 / 2026-12 | SIMD YUV ↔ RGB 转换 |
 | fast_image_resize | MIT OR Apache-2.0 | 6.2.0 / 2026-11 | SIMD 缩放 |
 | rubato | MIT OR Apache-2.0 | 5.1.1 / 2026-12 | 音频重采样 |
 | libxaac（Ittiam） | Apache-2.0 | 2026-10 | AAC-LC 数值表、心理声学、长短块切换、TNS；解码用的 SBR 和参数立体声 |
@@ -678,28 +696,24 @@ P1 轻量审查确认正确性、架构边界与已知风险。保留 P1 作为�
 - **保持码流的实现优化**。对同一输入、配置和控制序列，逐包比较编码字节，检查时间、随机访问标志和重建画面。
 - **改变码流的算法优化**。每帧重建须与独立解码结果逐字节一致，同时报告速度、码率与画质的变化。单个合成样例只能说明相应场景。
 
-## 11. 面向 chiyocast_universal 的集成验证
+## 11. 应用集成验证
 
 ### 11.1 库与应用的边界
 
-| Universal 组件 | wmedia 提供 | 应用负责 |
+| 领域 | wmedia 提供 | 应用负责 |
 |---|---|---|
-| `chiyocast_core`、`chiyocast_audio` | 整数时间基换算、样本计数、音频块、延迟信息 | 单调时钟、全局 Audio Sample Time（AST）、时钟偏移估算、漂移校正、混音与同步策略 |
-| `chiyocast_compositor` | CPU 平面视图、帧池、布局转换与平台导入能力 | wgpu 合成、资源与同步管理、回读选择 |
-| `chiyocast_media`、`apps/desktop` | 会话、能力查询、配置快照、封装和解封装 | 设备和会话生命周期、共享编码、广播队列、拥塞策略、网络、文件 IO |
-| `apps/web` | 单线程 wasm、可选 WebCodecs 适配、就绪通知 | 事件循环、浏览器权限、任务取消与资源释放 |
+| 音频与时间 | 整数时间基换算、样本计数、音频块、延迟信息 | 播放时钟、混音与同步 |
+| 视频 | CPU 平面视图、帧池、布局转换与设备导入能力 | 合成、渲染与资源同步 |
+| 媒体会话 | 能力查询、配置快照、封装和解封装 | 会话生命周期、调度、网络与文件 IO |
+| 浏览器 | 单线程 wasm、可选 WebCodecs 适配、就绪通知 | 事件循环、权限、任务取消与资源释放 |
 
-AST 的 `sample_index` 经范围检查后作为媒体位置，时间基为 `1/sample_rate`。`origin_us` 保留为应用时钟锚点，避免把每块样本先舍入到微秒再换回。RTP 回绕、网络时钟映射和播放追帧留给应用。项目、设备和网络标识不进入流描述。
+音频位置以采样数表示，时间基为 `1/sample_rate`。跨时钟换算时使用累计位置，避免逐块取整造成误差累积。项目、设备和网络标识不进入流描述。
 
 ### 11.2 验收用例
 
 1. **直播中途起录**。共享一个实际编码会话，A 持续推流，B 在 GOP 中途加入。B 从包获取当时的配置，等待或请求可解码 IDR，以该帧为录制零点并按同一原点平移音频。验证 A 的时间线不变。停止 B 后 A 继续运行。覆盖首个 IDR 前取消、队列满、丢失首个新配置包、分辨率变化和旧包积压。慢消费者的缓冲上限与丢弃策略由应用决定。
 2. **导入与转码**。MP4 解封装后解码、缩放、再编码，兼容音轨可直通。检查预览、暂停、seek 后无旧帧、结束排空、释放与重新打开。解码端的重排与 B 帧编码分开验证。
 3. **实时反馈与跨端**。强制 IDR 的请求遇到背压后仍生效，改码率不重建软件编码器。测试模拟延迟回调、硬件创建失败和浏览器缺少目标配置。验证应用可切换至支持的替代路径，异步回调不会污染新会话。
-
-### 11.3 应用迁移单独验收
-
-Universal 一次性替换 FFmpeg。在此之前，wmedia 第一版要覆盖软件编码的录制和推流、NVENC、连麦和 SRT 收流，以及文件导入（含透明 WebM）。Intel 和 AMD 的硬件编码不在范围内。10 位 HEVC 需要渲染端支持 P010 输入并把 HDR 转为 SDR。虚拟摄像头、`libsrt`、构建与分发依赖由应用负责。完全移除 FFmpeg 的验收包括无 FFmpeg 开发文件的干净构建和产物依赖检查。
 
 ## 12. 工程规范
 

@@ -1,0 +1,17 @@
+[package]
+name = "wmedia_vorbis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vorbis packet descriptions and optional mono and stereo decoding."
+
+[lints]
+workspace = true
+
+[features]
+default = ["decode"]
+decode = ["dep:wmedia_dsp"]
+
+[dependencies]
+wmedia_core.workspace = true
+wmedia_dsp = { workspace = true, optional = true }

@@ -79,9 +79,9 @@ class CorpusTests(unittest.TestCase):
                     self.assertEqual(row[key], original[key])
                 self.assertGreaterEqual(interval(row)[0], interval(original)[1])
 
-    def test_each_side_of_a_codec_has_one_recipe_and_one_lock(self):
+    def test_each_input_type_has_one_recipe_and_one_lock(self):
         self.assertEqual({p.name for p in DEFAULT.parent.glob("*.csv")},
-                         {"av.enc.csv", "av.enc.lock.csv", "av.dec.csv", "av.dec.lock.csv"})
+                         {f"av.{kind}{suffix}.csv" for kind in ("enc", "dec", "file") for suffix in ("", ".lock")})
 
     def test_public_manifests(self):
         main = load(DEFAULT)

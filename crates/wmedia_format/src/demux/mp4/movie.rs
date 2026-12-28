@@ -75,6 +75,7 @@ pub(super) struct Index {
     pending: Option<SampleRef>,
     pub selected: u8,
     pub descriptions: Vec<Description>,
+    pub first_entry: Option<[u8; 4]>,
     pub enabled: bool,
     pub video: bool,
     pub base: TimeBase,
@@ -235,6 +236,7 @@ impl Index {
             pending: None,
             selected: 0,
             descriptions: Vec::new(),
+            first_entry: None,
             enabled: false,
             video: false,
             base: movie,
@@ -285,6 +287,7 @@ impl Index {
         let mut entries = atoms(stsd.0);
         for _ in 0..count {
             let entry = entries.next().ok_or(Error::Truncated)??;
+            self.first_entry.get_or_insert(entry.kind);
             if let Some(references) = references.as_deref() {
                 let mut fields = Cursor(entry.body);
                 fields.bytes(6)?;
@@ -317,6 +320,22 @@ impl Index {
             self.tables = Some(tables);
         }
         Ok(())
+    }
+
+    /// A sync sample in MP4 does not promise fresh SBR or PS state. A
+    /// stream can update those headers only once. The AAC decoder can also
+    /// discover implicit SBR at core rates up to 24 kHz. In an HE build
+    /// start such tracks from the beginning until we have a state snapshot.
+    pub(super) fn needs_history(&self) -> bool {
+        cfg!(feature = "he-aac")
+            && self.descriptions.iter().flatten().any(|track| {
+                let wmedia_core::AnyStream::Audio(s) = &track.stream else {
+                    return false;
+                };
+                s.codec.codec.0 == "aac"
+                    && wmedia_aac::AudioSpecificConfig::read(&s.codec.init_data)
+                        .is_ok_and(|c| c.sbr().is_some() || c.core_rate().get() <= 24_000)
+            })
     }
 
     /// The first sample of sound that starts after a time.
@@ -448,6 +467,10 @@ impl Movie {
             if !track.video
                 && let Some(tables) = &track.tables
             {
+                if track.needs_history() {
+                    *at = Some(tables.at(0)?);
+                    continue;
+                }
                 // The packets are at least that long together.
                 let before = (track.descriptions.iter().flatten())
                     .map(sound_before)

@@ -1,0 +1,428 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+
+mod flac;
+mod mp3;
+mod pcm;
+
+use std::{ops::Range, sync::Arc};
+use wmedia_aac::{AudioSpecificConfig, Profile};
+use wmedia_audio::aac::AacDecoder;
+use wmedia_core::{
+    AnyPacket, AnyStream, Audio, CodecId, Decoder, Output, Packet, PcmBlock, Rounding, Session,
+    Speaker, StreamDesc, SubmitError, TimeBase, Timestamp,
+};
+use wmedia_format::demux::{Sample, Track};
+use wmedia_opus::OpusDecoder;
+
+/// Failure of one selected audio track. Other tracks and the reader are independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// Only sound tracks can be selected.
+    NotAudio,
+    /// No decoder for this codec.
+    Codec(CodecId),
+    /// Recognized, but the implementation or build lacks the indicated capability.
+    Unsupported(&'static str),
+    /// Corrupt configuration or compressed packet.
+    Damaged(&'static str),
+    /// Missing time anchor or unrepresentable timestamp.
+    Timestamp,
+    /// Refused an excessive size before allocating.
+    Limit(&'static str),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAudio => f.write_str("expected an audio track"),
+            Self::Codec(c) => write!(f, "unsupported audio codec {}", c.0),
+            Self::Unsupported(s) => write!(f, "unsupported {s}"),
+            Self::Damaged(s) => write!(f, "damaged {s}"),
+            Self::Timestamp => f.write_str("missing or out-of-range audio timestamp"),
+            Self::Limit(s) => write!(f, "audio limit exceeded ({s})"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+type Result<T> = std::result::Result<T, Error>;
+
+/// What the session kept from one decoded block, in output sample frames.
+/// A block can lie wholly in preroll, producing no output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trim {
+    /// Seconds per output sample frame.
+    pub clock: TimeBase,
+    /// Delay already subtracted from the packet position.
+    pub delay: usize,
+    /// Original length at its compensated position.
+    pub decoded: Range<i64>,
+    /// Intersection with the file and seek limits. No further trimming is needed.
+    pub kept: Range<i64>,
+}
+
+enum Engine {
+    Flac,
+    Vorbis(Box<wmedia_vorbis::Decoder>),
+    Mp3(Box<mp3::Decoder>),
+    Pcm(pcm::Pcm),
+    Aac(Box<AacDecoder>, Vec<Speaker>),
+    Opus(Box<OpusDecoder>),
+}
+
+fn vorbis_error(e: wmedia_vorbis::Error) -> Error {
+    match e {
+        wmedia_vorbis::Error::Limit(s) => Error::Limit(s),
+        wmedia_vorbis::Error::Unsupported(s) => Error::Unsupported(s),
+        _ => Error::Damaged("Vorbis packet or header"),
+    }
+}
+
+impl Engine {
+    fn new(stream: &StreamDesc<Audio>, presentation: Option<&Range<i64>>) -> Result<Self> {
+        let c = &stream.codec;
+        match (c.codec.0, c.framing.0) {
+            ("vorbis", "vorbis/packet") => Ok(Self::Vorbis(Box::new(
+                wmedia_vorbis::Decoder::new(&c.init_data).map_err(vorbis_error)?,
+            ))),
+            ("mp3", "mp3/frame") => Ok(Self::Mp3(Box::default())),
+            ("flac", "flac/frame") if c.init_data.len() == 34 => Ok(Self::Flac),
+            ("pcm", _) => Ok(Self::Pcm(pcm::Pcm::new(stream)?)),
+            ("aac", "aac/raw") => {
+                let config = AudioSpecificConfig::read(&c.init_data)
+                    .map_err(|_| Error::Damaged("AAC configuration"))?;
+                if config.profile() != Profile::Lc || config.frame_samples() != 1024 {
+                    return Err(Error::Unsupported("AAC profile or frame size"));
+                }
+                if config.sbr().is_some() && !cfg!(feature = "he-aac") {
+                    return Err(Error::Unsupported("HE-AAC (enable he-aac)"));
+                }
+                let start = presentation.map_or(0, |range| range.start);
+                let decoder = AacDecoder::new().with_noise_origin(start);
+                Ok(Self::Aac(Box::new(decoder), config.speakers()))
+            }
+            ("opus", "opus/packet") => {
+                let decoder = OpusDecoder::new(stream.media)
+                    .map_err(|_| Error::Unsupported("Opus layout"))?;
+                Ok(Self::Opus(Box::new(decoder)))
+            }
+            _ => Err(Error::Codec(c.codec)),
+        }
+    }
+
+    fn decode(&mut self, packet: &Packet<Audio>, preroll: bool) -> Result<Option<PcmBlock>> {
+        match self {
+            Self::Vorbis(decoder) => decoder.decode(&packet.data).map_err(vorbis_error),
+            Self::Mp3(decoder) => decoder.decode(packet, preroll),
+            Self::Flac => flac::decode(packet).map(Some),
+            Self::Pcm(pcm) => pcm.decode(packet).map(Some),
+            Self::Aac(d, _) => one(d.as_mut(), packet, "AAC access unit").map(Some),
+            Self::Opus(d) => one(d.as_mut(), packet, "Opus packet").map(Some),
+        }
+    }
+
+    fn delay(&self) -> usize {
+        if let Self::Aac(d, _) = self {
+            d.extension_delay()
+        } else {
+            0
+        }
+    }
+}
+
+fn one<D: Decoder<Media = Audio, Frame = PcmBlock>>(
+    d: &mut D,
+    packet: &Packet<Audio>,
+    what: &'static str,
+) -> Result<PcmBlock> {
+    d.send(packet.clone()).map_err(|e| match e {
+        SubmitError::Unsupported(_) => Error::Unsupported(what),
+        _ => Error::Damaged(what),
+    })?;
+    match d.receive() {
+        Ok(Output::Ready(block)) => Ok(block),
+        _ => Err(Error::Damaged(what)),
+    }
+}
+
+const MONO: &[Speaker] = &[Speaker::FrontCenter];
+const STEREO: &[Speaker] = &[Speaker::FrontLeft, Speaker::FrontRight];
+
+/// A synchronous, one-slot file decoder. Feed all packets of the selected
+/// track including preroll. Drain before retrying a rejected input.
+pub struct FileDecoder {
+    id: u32,
+    stream: Arc<StreamDesc<Audio>>,
+    engine: Engine,
+    presentation: Option<Range<i64>>,
+    target: Option<Timestamp>,
+    extension_start: Option<Timestamp>,
+    next: Option<Timestamp>,
+    end: Option<Timestamp>,
+    output: Option<PcmBlock>,
+    trim: Option<Trim>,
+    finished: bool,
+    compensate: bool,
+}
+
+impl FileDecoder {
+    /// Open the announced track, optionally discarding samples before a seek
+    /// target on the packet timeline. Feed a fresh announcement after seeking.
+    pub fn new(track: &Track, target: Option<Timestamp>) -> Result<Self> {
+        let AnyStream::Audio(stream) = &track.stream else {
+            return Err(Error::NotAudio);
+        };
+        let engine = Engine::new(stream, track.presentation.as_ref())?;
+        Ok(Self {
+            id: track.id,
+            stream: stream.clone(),
+            engine,
+            presentation: track.presentation.clone(),
+            target,
+            extension_start: None,
+            next: None,
+            end: None,
+            output: None,
+            trim: None,
+            finished: false,
+            compensate: true,
+        })
+    }
+
+    /// Use this only when the file's edit already accounts for the decoder's
+    /// extra SBR delay. No automatic inference from the size of an edit.
+    pub fn with_sbr_delay_in_edit(mut self) -> Self {
+        self.compensate = false;
+        self
+    }
+
+    /// Speakers for the actual output, or None for an unknown channel layout.
+    pub fn speakers(&self, media: Audio) -> Option<&[Speaker]> {
+        match &self.engine {
+            Engine::Pcm(p) if p.speakers.is_some() => p.speakers.as_deref(),
+            Engine::Aac(_, s) if s.len() == media.channels.get() as usize => Some(s),
+            _ => match media.channels.get() {
+                1 => Some(MONO),
+                2 => Some(STEREO),
+                _ => None,
+            },
+        }
+    }
+
+    /// Sample coordinates of the last decoded block, including empty intersections.
+    pub fn last_trim(&self) -> Option<&Trim> {
+        self.trim.as_ref()
+    }
+
+    /// Reset the decoder for a new position without changing track configuration.
+    pub fn restart(&mut self, target: Option<Timestamp>) -> Result<()> {
+        self.reset()?;
+        self.target = target;
+        Ok(())
+    }
+
+    /// Submit just this track. Wrong IDs and configurations return the original sample.
+    #[expect(
+        clippy::result_large_err,
+        reason = "return the original sample for retry without allocation"
+    )]
+    pub fn send(&mut self, sample: Sample) -> std::result::Result<(), SubmitError<Sample, Error>> {
+        if self.finished {
+            return Err(SubmitError::Finished(sample));
+        }
+        if self.output.is_some() {
+            return Err(SubmitError::Full(sample));
+        }
+        let AnyPacket::Audio(ref packet) = sample.packet else {
+            return Err(SubmitError::Unsupported(sample));
+        };
+        if sample.track != self.id || (packet.stream != self.stream) {
+            return Err(SubmitError::Unsupported(sample));
+        }
+        if let Err(e) = self.submit(packet, sample.discard_padding_ns) {
+            return Err(SubmitError::Failed(sample, e));
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self, packet: &Packet<Audio>, padding: i64) -> Result<()> {
+        let time_base = self.stream.time_base;
+        let at = packet
+            .timing
+            .pts
+            .map(|ticks| Timestamp { ticks, time_base })
+            .or(self.next)
+            .ok_or(Error::Timestamp)?;
+        let preroll = matches!(self.engine, Engine::Mp3(_))
+            && at.ticks > 0
+            && self
+                .target
+                .and_then(|t| t.rescale(time_base, Rounding::Floor))
+                .is_some_and(|t| {
+                    packet
+                        .timing
+                        .duration
+                        .is_some_and(|n| t.ticks >= at.ticks && t.ticks.abs_diff(at.ticks) >= n)
+                });
+        let block = self.engine.decode(packet, preroll)?;
+        self.trim = None;
+        if let Some(block) = block {
+            // An MP4 sample table can shorten the last AAC access unit even without an edit.
+            self.end = if matches!(self.engine, Engine::Aac(..))
+                && let Some(duration) = packet.timing.duration
+            {
+                let end = at
+                    .rescale(time_base, Rounding::Nearest)
+                    .ok_or(Error::Timestamp)?
+                    .ticks
+                    .checked_add(i64::try_from(duration).map_err(|_| Error::Timestamp)?)
+                    .ok_or(Error::Timestamp)?;
+                Some(Timestamp {
+                    ticks: end,
+                    time_base,
+                })
+            } else {
+                None
+            };
+            self.keep(block, at, padding)?;
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, mut block: PcmBlock, at: Timestamp, padding: i64) -> Result<()> {
+        let clock = TimeBase::from_sample_rate(block.media().sample_rate);
+        let convert = |t: Timestamp| {
+            t.rescale(clock, Rounding::Nearest)
+                .map(|t| t.ticks)
+                .ok_or(Error::Timestamp)
+        };
+        let delay = if self.compensate {
+            self.engine.delay()
+        } else {
+            0
+        };
+        let raw = convert(at)?;
+        let frames = block.frames() as i64;
+        let next = raw.checked_add(frames).ok_or(Error::Timestamp)?;
+        let b = raw.checked_sub(delay as i64).ok_or(Error::Timestamp)?;
+        let e = next - delay as i64;
+        let mut start = b;
+        let mut end = e;
+        if let Some(allowed) = &self.presentation {
+            let tick = |ticks| {
+                convert(Timestamp {
+                    ticks,
+                    time_base: self.stream.time_base,
+                })
+            };
+            start = start.max(tick(allowed.start)?);
+            end = end.min(tick(allowed.end)?);
+        }
+        if delay != 0 {
+            // An implicit extension can first appear after ordinary LC blocks
+            // have already been delivered. Do not re-emit their final samples.
+            let origin = *self.extension_start.get_or_insert(at);
+            start = start.max(convert(origin)?);
+        }
+        if let Some(t) = self.target {
+            start = start.max(convert(t)?);
+        }
+        if let Some(t) = self.end {
+            end = end.min(convert(t)?);
+        }
+        if padding != 0 {
+            let pad = convert(Timestamp {
+                ticks: padding,
+                time_base: TimeBase::new(1, 1_000_000_000).unwrap(),
+            })?;
+            if pad > 0 {
+                end = end.min(e.checked_sub(pad).ok_or(Error::Timestamp)?);
+            } else {
+                start = start.max(b.checked_sub(pad).ok_or(Error::Timestamp)?);
+            }
+        }
+        start = start.min(e);
+        end = end.max(start);
+        self.next = Some(Timestamp {
+            ticks: next,
+            time_base: clock,
+        });
+        self.trim = Some(Trim {
+            clock,
+            delay,
+            decoded: b..e,
+            kept: start..end,
+        });
+        if start < end {
+            if start != b || end != e {
+                let range = (start - b) as usize..(end - b) as usize;
+                let channels: Vec<_> = (0..block.media().channels.get() as usize)
+                    .map(|c| &block.channel(c).unwrap()[range.clone()])
+                    .collect();
+                block = PcmBlock::from_planar(block.media(), &channels)
+                    .ok_or(Error::Damaged("PCM layout"))?;
+            }
+            block.pts = Some(Timestamp {
+                ticks: start,
+                time_base: clock,
+            });
+            self.output = Some(block);
+        }
+        Ok(())
+    }
+
+    /// Return only valid PCM in its actual clock. After finish, keep calling until End.
+    pub fn receive(&mut self) -> Result<Output<PcmBlock>> {
+        if let Some(block) = self.output.take() {
+            return Ok(Output::Ready(block));
+        }
+        if !self.finished {
+            return Ok(Output::NeedInput);
+        }
+        if let Engine::Aac(d, _) = &mut self.engine
+            && let Output::Ready(block) = d.receive().map_err(|_| Error::Damaged("AAC drain"))?
+        {
+            let at = block.pts.or(self.next).ok_or(Error::Timestamp)?;
+            self.keep(block, at, 0)?;
+            if let Some(block) = self.output.take() {
+                return Ok(Output::Ready(block));
+            }
+        }
+        Ok(Output::End)
+    }
+}
+
+impl Session for FileDecoder {
+    type Error = Error;
+
+    fn finish(&mut self) -> Result<()> {
+        match &mut self.engine {
+            Engine::Aac(d, _) => {
+                let done = if self.compensate {
+                    d.finish_with_tail()
+                } else {
+                    d.finish()
+                };
+                done.map_err(|_| Error::Damaged("AAC drain"))?;
+            }
+            Engine::Opus(d) => d.finish().map_err(|_| Error::Damaged("Opus drain"))?,
+            Engine::Pcm(_) | Engine::Flac | Engine::Mp3(_) | Engine::Vorbis(_) => {}
+        }
+        self.finished = true;
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.engine = Engine::new(&self.stream, self.presentation.as_ref())?;
+        self.finished = false;
+        self.next = None;
+        self.end = None;
+        self.extension_start = None;
+        self.target = None;
+        self.output = None;
+        self.trim = None;
+        Ok(())
+    }
+}

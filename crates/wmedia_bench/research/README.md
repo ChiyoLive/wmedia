@@ -6,6 +6,12 @@ What we tried in order to make the codecs faster or their output better, what wo
 
 The linked `results.csv` archives preserve the original measurements and their rules. New measurements go to a separate `history.csv` in each directory. Use the component’s `report --results PATH` with either version. H.264 acceptance keeps its own per-point evidence and scorecard.
 
+## File audio and CPU conversion
+
+The [file playback benchmarks](../README.md#file-playback) measure the whole process. Keep these timings separate from the codec baselines.
+
+[CPU pixel comparisons](video/scale/README.md) cover libyuv, the two Rust candidates, sampling differences and stride handling.
+
 ## Dual speed baseline
 
 **44 of 120 points reached both controls.** With just FFmpeg, 101 would have passed. With just the native library, 51 would have passed. These are counts of individual configurations. Opus decoding accounts for 24 of 40 points per host, so totals should not be used to rank CPUs.

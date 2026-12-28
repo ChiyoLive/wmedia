@@ -3,6 +3,7 @@
 //! EBML and block parsing adapted from matroska-demuxer 0.8.3 (MIT).
 //! See LICENSE-matroska-demuxer and the source notes in each module.
 //! The byte-stream interface, seek state and mappings belong to wmedia.
+mod audio;
 mod block;
 mod ebml;
 mod media;
@@ -66,6 +67,8 @@ pub struct MatroskaDemuxer {
     /// Duration in units of the scale.
     length: Option<f64>,
     finished: bool,
+    /// MediaReader needs codec durations within an audio lace.
+    file_audio: bool,
 }
 
 /// Where the index is, from the SeekHead.
@@ -178,6 +181,7 @@ impl MatroskaDemuxer {
                         entry,
                         timestamp,
                         self.scale.unwrap_or(1_000_000),
+                        self.file_audio,
                         &mut emit,
                     ) {
                         Err(Error::Unsupported(reason)) => {
