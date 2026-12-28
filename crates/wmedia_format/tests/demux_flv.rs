@@ -291,6 +291,32 @@ fn empty_av1_start_waits_for_a_sequence_header() {
 }
 
 #[test]
+fn an_empty_aac_configuration_is_no_configuration() {
+    let config = tag(8, 0, &[0xaf, 0, 0x11, 0x90]);
+    let sound = |ms| tag(8, ms, &[&[0xaf, 1], SILENCE].concat());
+    for empty in [&b"\xaf\0"[..], b"\x90mp4a"] {
+        // Before the real one, and later it does not end the track.
+        let empty = tag(8, 0, empty);
+        let parts = [FILE, &empty, &config, &sound(0), &empty, &sound(21)];
+        let events = read(&parts.concat().into(), 7).unwrap();
+        assert!(matches!(events[0], Event::Track(_)));
+        assert_eq!(
+            events[1..]
+                .iter()
+                .map(|e| audio(e).data.len())
+                .sum::<usize>(),
+            12
+        );
+        // Nothing can be decoded without a real one.
+        let result = read(&[FILE, &empty, &sound(0)].concat().into(), 7);
+        assert_eq!(
+            result.unwrap_err(),
+            Error::Invalid("missing FLV sequence header")
+        );
+    }
+}
+
+#[test]
 fn header_body_and_previous_size_must_be_complete() {
     let seq = tag(8, 0, &aac_payload(true, &[0x11, 0x90]));
     let bytes = Bytes::from([FILE.to_vec(), seq].concat());

@@ -416,12 +416,14 @@ impl Container for MpegTsFile {
             return Ok(self.feed.end.unwrap_or(missing).and(missing)?);
         }
         if self.known.is_empty() {
+            // The first ones describe the start of the file.
             for event in self.feed.events() {
-                match event {
-                    Event::Track(track) => self.known.insert(track.id, Ok(track.clone())),
-                    &Event::Unsupported { track, reason } => self.known.insert(track, Err(reason)),
-                    _ => None,
+                let (id, track) = match event {
+                    Event::Track(track) => (track.id, Ok(track.clone())),
+                    &Event::Unsupported { track, reason } => (track, Err(reason)),
+                    _ => continue,
                 };
+                self.known.entry(id).or_insert(track);
             }
         }
         self.read_tail(input)
