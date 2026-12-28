@@ -8,7 +8,7 @@
 
 ## 音频文件与 CPU 转换
 
-[联调报告](../../wmedia/UNIVERSAL.zh.md)记录原始开发集、生成图案与采样、索引开销、标量和平台内核以及实测范围。文件播放按完整进程计时，与编解码器速度基线分开记录。
+[文件播放评测](../README.md#file-playback)按完整进程计时，与编解码器速度基线分开记录。
 
 [CPU 像素转换对照](video/scale/README.zh.md)记录 libyuv 基线、两个 Rust 候选库以及采样和步长差异。
 

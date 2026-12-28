@@ -8,7 +8,7 @@ The linked `results.csv` archives preserve the original measurements and their r
 
 ## File audio and CPU conversion
 
-The [integration report](../../wmedia/UNIVERSAL.md) covers the original development files, generated frame and sample checks, index costs, scalar and native layouts, and platform limits. Whole-process file timings are separate from the codec baselines.
+The [file playback benchmarks](../README.md#file-playback) measure the whole process. Keep these timings separate from the codec baselines.
 
 [CPU pixel comparisons](video/scale/README.md) cover libyuv, the two Rust candidates, sampling differences and stride handling.
 

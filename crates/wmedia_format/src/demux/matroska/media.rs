@@ -6,17 +6,19 @@ use super::{
         feed::{Chunks, Feed, Skip},
         media::{
             Container, Description, Format, Input, MediaInfo, Precision, Reads, SeekState, Span,
-            TrackInfo, TrackKind, ns_of, sound_before,
+            TrackInfo, TrackKind, ns_of,
         },
     },
-    Error, Event, MAX_CONFIG, MatroskaDemuxer, Result, base,
-    block::{Block, inferred_duration},
-    ebml::{Header, children, unsigned},
+    Error, Event, MAX_CONFIG, MAX_SAMPLE, MatroskaDemuxer, Result,
+    audio::{Frames, Timeline},
+    base,
+    block::Block,
+    ebml::{Header, children, signed, unsigned},
     reader::{BLOCK_GROUP, CLUSTER, CUE_POINT, CUES, SEEK_HEAD, SIMPLE_BLOCK, TIMESTAMP},
-    track::Entry,
+    track::{Clock, Entry},
 };
 use std::collections::BTreeMap;
-use wmedia_core::{AnyStream, Bytes, Timestamp};
+use wmedia_core::{AnyPacket, AnyStream, Bytes, Timestamp};
 
 const MAX_CUES: u64 = 64 << 20;
 const SECOND: i64 = 1_000_000_000;
@@ -25,6 +27,7 @@ const SECOND: i64 = 1_000_000_000;
 pub(in super::super) struct MatroskaFile {
     pub demuxer: MatroskaDemuxer,
     feed: Feed,
+    audio: BTreeMap<u32, Timeline>,
     /// End of the last sample of each track, from a scan.
     ends: BTreeMap<u32, i64>,
     scan: Option<Scan>,
@@ -46,12 +49,20 @@ struct Scan {
     at: u64,
     cluster: u64,
     timestamp: Option<u64>,
-    /// A BlockGroup that has not ended, with its block, duration and whether
-    /// it refers to another picture.
-    group: Option<(u64, Option<Head>, Option<u64>, bool)>,
+    group: Option<Group>,
+    audio: BTreeMap<u32, Timeline>,
     /// Of each track: time and place of the last entry, and the last sample.
     entries: BTreeMap<u32, i64>,
     last: BTreeMap<u32, i64>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Group {
+    end: u64,
+    head: Option<Head>,
+    duration: Option<u64>,
+    reference: bool,
+    padding: i64,
 }
 
 /// The start of a block.
@@ -60,8 +71,8 @@ struct Head {
     track: u32,
     ticks: i64,
     key: bool,
-    /// Together, if it follows from the frames.
     length: Option<u64>,
+    audio: Option<Frames>,
 }
 
 impl MatroskaDemuxer {
@@ -145,6 +156,9 @@ impl MatroskaFile {
 
     fn go(&mut self, place: Option<u64>, skip: BTreeMap<u32, Skip>) {
         let demuxer = &mut self.demuxer;
+        for timeline in self.audio.values_mut() {
+            timeline.restart();
+        }
         if let Some(place) = place {
             demuxer.reader.seek(place);
             demuxer.finished = false;
@@ -167,21 +181,22 @@ impl MatroskaFile {
             .unwrap_or(u64::MAX)
             .min(input.size);
         loop {
-            if let Some((end, head, length, reference)) = scan.group
-                && scan.at >= end
+            if let Some(group) = scan.group
+                && scan.at >= group.end
             {
                 scan.group = None;
-                if let Some(head) = head {
-                    let length = length
+                if let Some(head) = group.head {
+                    let length = group
+                        .duration
                         .and_then(|n| n.checked_mul(demuxer.scale()))
                         .or(head.length);
-                    let key = !reference;
+                    let key = !group.reference;
                     let head = Head {
                         key,
                         length,
                         ..head
                     };
-                    scan.block(head, demuxer, &mut self.ends)?;
+                    scan.block(head, group.padding, demuxer, &mut self.ends)?;
                 }
             }
             if scan.at >= size {
@@ -204,7 +219,10 @@ impl MatroskaFile {
                 (_, None) => return Err(Error::Invalid("unknown element size").into()),
                 (_, Some(n)) if n > size.saturating_sub(body) => return Ok(()),
                 (BLOCK_GROUP, Some(n)) => {
-                    scan.group = Some((body + n, None, None, false));
+                    scan.group = Some(Group {
+                        end: body + n,
+                        ..Group::default()
+                    });
                     scan.at = body;
                     continue;
                 }
@@ -214,12 +232,17 @@ impl MatroskaFile {
                 (0x9b, Some(n)) if n <= 8 => {
                     let length = unsigned(&input.get(body..body + n)?)?;
                     if let Some(group) = &mut scan.group {
-                        group.2 = Some(length);
+                        group.duration = Some(length);
+                    }
+                }
+                (0x75a2, Some(n)) if n <= 8 => {
+                    if let Some(group) = &mut scan.group {
+                        group.padding = signed(&input.get(body..body + n)?)?;
                     }
                 }
                 (0xfb, _) => {
                     if let Some(group) = &mut scan.group {
-                        group.3 = true;
+                        group.reference = true;
                     }
                 }
                 (id @ (SIMPLE_BLOCK | 0xa1), Some(n)) => {
@@ -230,6 +253,22 @@ impl MatroskaFile {
                         .timestamp
                         .ok_or(Error::Invalid("missing Cluster Timestamp"))?;
                     if let Some(Some(entry)) = demuxer.tracks.get(&block.track) {
+                        let laced = block.flags & 6 != 0;
+                        let count = if laced {
+                            1 + u64::from(*block.frames.first().ok_or(Error::Truncated)?)
+                        } else {
+                            1
+                        };
+                        let length = entry.duration.and_then(|n| n.checked_mul(count));
+                        let audio = if laced && matches!(entry.clock, Clock::Opus) {
+                            if n > MAX_SAMPLE as u64 {
+                                return Err(Error::Limit("Matroska Block").into());
+                            }
+                            let data = input.get(body..body + n)?;
+                            Block::read(&data, true)?.audio_frames(entry)?
+                        } else {
+                            block.audio_frames(entry)?
+                        };
                         let head = Head {
                             track: block.track,
                             ticks: i64::try_from(time)
@@ -237,11 +276,12 @@ impl MatroskaFile {
                                 .and_then(|t| t.checked_add(block.relative.into()))
                                 .ok_or(super::TIME)?,
                             key: block.key,
-                            length: block.length(entry),
+                            length,
+                            audio,
                         };
                         match &mut scan.group {
-                            Some(group) if id != SIMPLE_BLOCK => group.1 = Some(head),
-                            _ => scan.block(head, demuxer, &mut self.ends)?,
+                            Some(group) if id != SIMPLE_BLOCK => group.head = Some(head),
+                            _ => scan.block(head, 0, demuxer, &mut self.ends)?,
                         }
                     }
                 }
@@ -256,6 +296,7 @@ impl Scan {
     fn block(
         &mut self,
         head: Head,
+        padding: i64,
         demuxer: &mut MatroskaDemuxer,
         ends: &mut BTreeMap<u32, i64>,
     ) -> Result<()> {
@@ -265,9 +306,20 @@ impl Scan {
         };
         let time = i128::from(head.ticks) * i128::from(scale) - i128::from(entry.delay);
         let time = i64::try_from(time).map_err(|_| super::TIME)?;
+        let (time, duration) = if let Some(frames) = head.audio {
+            let (at, len) = self
+                .audio
+                .entry(head.track)
+                .or_default()
+                .align(frames, time, scale, time)?;
+            (at, Some(len))
+        } else {
+            (time, head.length)
+        };
+        let duration = duration.map(|len| len.saturating_sub(padding.max(0) as u64));
         let before = self.last.insert(head.track, time);
         // Without any other information it is as long as the one before.
-        let length = (head.length.and_then(|n| i64::try_from(n).ok()))
+        let length = (duration.and_then(|n| i64::try_from(n).ok()))
             .or_else(|| Some(time.saturating_sub(before?).max(0)))
             .unwrap_or(0);
         let end = ends.entry(head.track).or_insert(i64::MIN);
@@ -283,23 +335,6 @@ impl Scan {
             demuxer.add_cue(head.track, ticks, self.cluster)?;
         }
         Ok(())
-    }
-}
-
-impl Block<'_> {
-    /// Playing time of all frames in nanoseconds, from their first bytes.
-    fn length(&self, entry: &Entry) -> Option<u64> {
-        let laced = self.flags & 6 != 0;
-        let count = match self.frames.first() {
-            Some(&n) if laced => u64::from(n) + 1,
-            _ => 1,
-        };
-        let one = entry.duration.or_else(|| {
-            // The first packet of a lace starts after its sizes.
-            let data = if laced { &[] } else { self.frames };
-            inferred_duration(&entry.clock, data, &mut 0)
-        })?;
-        one.checked_mul(count)
     }
 }
 
@@ -322,6 +357,7 @@ pub(in super::super) fn frame_rate(ns: u64) -> Option<(u32, u32)> {
 
 impl Container for MatroskaFile {
     fn open(&mut self, input: Input<'_>) -> Reads<()> {
+        self.demuxer.file_audio = true;
         self.feed.open(input, &mut self.demuxer, |demuxer, first| {
             !demuxer.tracks.is_empty() && demuxer.known().all(|(id, _)| first.contains_key(&id))
         })?;
@@ -329,6 +365,27 @@ impl Container for MatroskaFile {
             && self.demuxer.tracks.is_empty()
         {
             return Err(e.into());
+        }
+        let mut padding = BTreeMap::new();
+        for event in self.feed.events() {
+            if let Event::Packet(sample) = event {
+                padding
+                    .entry(sample.track)
+                    .or_insert(sample.discard_padding_ns);
+            }
+        }
+        for (&id, entry) in &mut self.demuxer.tracks {
+            if let Some(entry) = entry
+                && !matches!(entry.clock, Clock::Unknown)
+            {
+                let pad = padding.get(&id).copied().unwrap_or_default();
+                let start = self
+                    .feed
+                    .first
+                    .get(&id)
+                    .map_or(0, |&t| entry.audio_start(t, pad));
+                entry.track.presentation = Some(start..i64::MAX);
+            }
         }
         self.read_cues(input)
     }
@@ -360,7 +417,9 @@ impl Container for MatroskaFile {
             }
             // What comes before zero is only for the decoder.
             let span = self.feed.first.get(&id).map(|&start| Span {
-                start: start.max(0),
+                start: known
+                    .and_then(|e| e.track.presentation.as_ref())
+                    .map_or(start.max(0), |range| range.start),
                 end: self.ends.get(&id).copied(),
             });
             track.set_span(span, base(), Precision::Exact);
@@ -391,7 +450,35 @@ impl Container for MatroskaFile {
     }
 
     fn next(&mut self, input: Input<'_>) -> Reads<Option<Event>> {
-        self.feed.next(input, &mut self.demuxer)
+        let mut event = self.feed.next(input, &mut self.demuxer)?;
+        match &mut event {
+            Some(Event::Track(track)) => {
+                // Announcements buffered during open predate the first packet.
+                if let Some(Some(entry)) = self.demuxer.tracks.get(&track.id) {
+                    track.presentation = entry.track.presentation.clone();
+                }
+            }
+            Some(Event::Packet(sample)) => {
+                if let AnyPacket::Audio(packet) = &mut sample.packet
+                    && let Some(Some(entry)) = self.demuxer.tracks.get(&sample.track)
+                    && let Some(pts) = packet.timing.pts
+                    && let Some(frames) = entry.clock.frames(&packet.data)
+                {
+                    let first = *self.feed.first.get(&sample.track).unwrap_or(&pts);
+                    let scale = self.demuxer.scale();
+                    let (at, len) = self
+                        .audio
+                        .entry(sample.track)
+                        .or_default()
+                        .align(frames, first, scale, pts)?;
+                    packet.timing.pts = Some(at);
+                    packet.timing.dts = Some(at);
+                    packet.timing.duration = Some(len);
+                }
+            }
+            _ => {}
+        }
+        Ok(event)
     }
 
     fn rewind(&mut self) -> Result<()> {
@@ -426,7 +513,7 @@ impl Container for MatroskaFile {
             if !matches!(entry.track.stream, AnyStream::Audio(_)) {
                 continue;
             }
-            let from = sound.saturating_sub(sound_before(&entry.track));
+            let from = sound.saturating_sub(entry.history(demuxer.scale()));
             let cues = demuxer
                 .known()
                 .filter_map(|(id, entry)| demuxer.cue_before(id, entry, from));
@@ -443,7 +530,10 @@ impl Container for MatroskaFile {
 
     fn scan(&mut self, input: Input<'_>) -> Reads<()> {
         self.walk(input)?;
-        (self.scan, self.scanned) = (None, true);
+        if let Some(scan) = self.scan.take() {
+            self.audio = scan.audio;
+        }
+        self.scanned = true;
         self.rewind()?;
         Ok(())
     }
