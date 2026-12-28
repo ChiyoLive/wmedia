@@ -450,33 +450,36 @@ impl Container for MatroskaFile {
     }
 
     fn next(&mut self, input: Input<'_>) -> Reads<Option<Event>> {
-        let mut event = self.feed.next(input, &mut self.demuxer)?;
-        match &mut event {
-            Some(Event::Track(track)) => {
-                // Announcements buffered during open predate the first packet.
-                if let Some(Some(entry)) = self.demuxer.tracks.get(&track.id) {
-                    track.presentation = entry.track.presentation.clone();
-                }
+        let Self {
+            demuxer,
+            feed,
+            audio,
+            ..
+        } = self;
+        // Packets before the target of a seek can have a gap as well.
+        let mut event = feed.next_with(input, demuxer, |demuxer, first, sample| {
+            if let AnyPacket::Audio(packet) = &mut sample.packet
+                && let Some(Some(entry)) = demuxer.tracks.get(&sample.track)
+                && let Some(pts) = packet.timing.pts
+                && let Some(frames) = entry.clock.frames(&packet.data)
+            {
+                let (at, len) = audio.entry(sample.track).or_default().align(
+                    frames,
+                    first.unwrap_or(pts),
+                    demuxer.scale(),
+                    pts,
+                )?;
+                packet.timing.pts = Some(at);
+                packet.timing.dts = Some(at);
+                packet.timing.duration = Some(len);
             }
-            Some(Event::Packet(sample)) => {
-                if let AnyPacket::Audio(packet) = &mut sample.packet
-                    && let Some(Some(entry)) = self.demuxer.tracks.get(&sample.track)
-                    && let Some(pts) = packet.timing.pts
-                    && let Some(frames) = entry.clock.frames(&packet.data)
-                {
-                    let first = *self.feed.first.get(&sample.track).unwrap_or(&pts);
-                    let scale = self.demuxer.scale();
-                    let (at, len) = self
-                        .audio
-                        .entry(sample.track)
-                        .or_default()
-                        .align(frames, first, scale, pts)?;
-                    packet.timing.pts = Some(at);
-                    packet.timing.dts = Some(at);
-                    packet.timing.duration = Some(len);
-                }
-            }
-            _ => {}
+            Ok(())
+        })?;
+        if let Some(Event::Track(track)) = &mut event
+            // Announcements buffered during open predate the first packet.
+            && let Some(Some(entry)) = demuxer.tracks.get(&track.id)
+        {
+            track.presentation = entry.track.presentation.clone();
         }
         Ok(event)
     }

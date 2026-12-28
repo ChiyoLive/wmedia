@@ -13,6 +13,18 @@ fn elem(id: u32, payload: impl AsRef<[u8]>) -> Vec<u8> {
 }
 
 fn file(codec: &str, private: &[u8], delay: u64, blocks: Vec<u8>) -> Bytes {
+    clusters(codec, private, delay, &[(0, blocks)], false)
+}
+
+/// Each Cluster has its time in milliseconds. With Cues the first seek goes
+/// to one of them without a scan.
+fn clusters(
+    codec: &str,
+    private: &[u8],
+    delay: u64,
+    clusters: &[(u64, Vec<u8>)],
+    cues: bool,
+) -> Bytes {
     let track = [
         elem(0xd7, [1]),
         elem(0x83, [2]),
@@ -22,12 +34,31 @@ fn file(codec: &str, private: &[u8], delay: u64, blocks: Vec<u8>) -> Bytes {
         elem(0x56bb, 350_000_000u64.to_be_bytes()),
     ]
     .concat();
-    let segment = [
-        elem(0x1549a966, []),
-        elem(0x1654ae6b, elem(0xae, track)),
-        elem(0x1f43b675, [elem(0xe7, [0]), blocks].concat()),
-    ]
-    .concat();
+    let head = [elem(0x1549a966, []), elem(0x1654ae6b, elem(0xae, track))].concat();
+    let body: Vec<_> = clusters
+        .iter()
+        .map(|(ms, blocks)| {
+            let time = elem(0xe7, ms.to_be_bytes());
+            elem(0x1f43b675, [&time[..], blocks].concat())
+        })
+        .collect();
+    // All numbers have eight bytes, so the length does not depend on them.
+    let index = |mut at: usize| {
+        let mut points = Vec::new();
+        for ((ms, _), cluster) in clusters.iter().zip(&body) {
+            let place = [elem(0xf7, [1]), elem(0xf1, (at as u64).to_be_bytes())].concat();
+            let point = [elem(0xb3, ms.to_be_bytes()), elem(0xb7, place)].concat();
+            points.extend(elem(0xbb, point));
+            at += cluster.len();
+        }
+        elem(0x1c53bb6b, points)
+    };
+    let index = if cues {
+        index(head.len() + index(0).len())
+    } else {
+        Vec::new()
+    };
+    let segment = [head, index, body.concat()].concat();
     let doc = if codec == "A_OPUS" {
         "webm"
     } else {
@@ -315,6 +346,99 @@ fn opus_lace_uses_individual_lengths_and_shared_padding() {
         8_500_000
     );
     assert_eq!(f.play(Some(0)).pcm, pass.pcm);
+}
+
+/// Compare seeks of a new reader and of one that has read the file with what
+/// follows the same position from the start.
+fn seeks_agree(data: &Bytes, rate: u32, targets: &[i64]) -> Vec<Range<i64>> {
+    let mut warm = AudioFile::open(data.clone(), rate);
+    assert_eq!(warm.reader.info().unwrap().seek, SeekState::Ready);
+    let all = warm.play(None).ranges;
+    for &at in targets {
+        let rest = all.iter().filter(|r| r.end > at);
+        let rest: Vec<_> = rest.map(|r| at.max(r.start)..r.end).collect();
+        let mut cold = AudioFile::open(data.clone(), rate);
+        assert_eq!(cold.play(Some(at)).ranges, rest, "first seek to {at}");
+        assert_eq!(warm.play(Some(at)).ranges, rest, "later seek to {at}");
+    }
+    all
+}
+
+/// Units with times rounded to milliseconds, in Clusters of this many.
+fn units(starts: &[f64], data: &[u8], per_cluster: usize) -> Vec<(u64, Vec<u8>)> {
+    let ms = |t: &f64| t.round() as u64;
+    starts
+        .chunks(per_cluster)
+        .map(|part| {
+            let start = ms(&part[0]);
+            let blocks = part.iter().map(|t| block((ms(t) - start) as i16, data, 0));
+            (start, blocks.collect::<Vec<_>>().concat())
+        })
+        .collect()
+}
+
+#[test]
+fn first_seek_beyond_an_opus_gap() {
+    // The second part starts at each phase of the 2.5 ms grid, and in the
+    // last case after two gaps. 1098 is the file of the first report.
+    for gaps in [
+        &[1098.][..],
+        &[1099.],
+        &[1100.],
+        &[1101.],
+        &[1102.],
+        &[1101., 2004.],
+    ] {
+        let mut starts = vec![0.];
+        starts.extend((0..24).map(|i| 21. + f64::from(i) * 20.));
+        for gap in gaps {
+            starts.extend((0..36).map(|i| gap + f64::from(i) * 20.));
+        }
+        // The landing Cluster has the gap, starts with it or comes later.
+        for per_cluster in [1000, 25, 10] {
+            let parts = units(&starts, SILENCE, per_cluster);
+            let data = clusters("A_OPUS", OPUS, 6_500_000, &parts, true);
+            let targets = [0, 11_000, 35_000, 55_000, 70_000, 100_000, 120_000];
+            let all = seeks_agree(&data, 48000, &targets);
+            assert_eq!(all.len(), 1 + gaps.len());
+            assert_eq!(all[0], 0..23_688);
+            // Never further from the time in the file than its precision.
+            for (part, gap) in all[1..].iter().zip(gaps) {
+                assert!((part.start as f64 / 48. - (gap - 6.5)).abs() <= 1.);
+            }
+        }
+    }
+}
+
+#[test]
+fn first_seek_beyond_an_aac_gap_that_the_reader_passes() {
+    for (rate, config) in [(48000, [0x11, 0x88]), (44100, [0x12, 0x08])] {
+        let unit = 1024. * 1000. / f64::from(rate);
+        for gap in [1000.2, 1003.7, 1011.4, 1019.9] {
+            let mut starts: Vec<_> = (0..30).map(|i| f64::from(i) * unit).collect();
+            starts.extend((0..90).map(|i| gap + f64::from(i) * unit));
+            let data = clusters("A_AAC", &config, 0, &units(&starts, AAC, 1000), true);
+            let targets = [0, 20_000, 40_000, 60_000, 100_000, 130_000];
+            assert_eq!(seeks_agree(&data, rate, &targets).len(), 2);
+        }
+    }
+}
+
+#[test]
+fn rounding_behind_a_gap_is_not_another_gap() {
+    for (rate, config) in [(48000, [0x11, 0x88]), (44100, [0x12, 0x08])] {
+        let unit = 1024. * 1000. / f64::from(rate);
+        // All phases of a unit in steps of a quarter of a millisecond.
+        for phase in 0..96 {
+            let gap = 200. + f64::from(phase) / 4.;
+            let mut starts: Vec<_> = (0..5).map(|i| f64::from(i) * unit).collect();
+            starts.extend((0..40).map(|i| gap + f64::from(i) * unit));
+            let data = clusters("A_AAC", &config, 0, &units(&starts, AAC, 1000), false);
+            let ranges = AudioFile::open(data, rate).play(None).ranges;
+            assert_eq!(ranges.len(), 2, "{ranges:?}");
+            assert_eq!(ranges[1].end - ranges[1].start, 40 * 1024);
+        }
+    }
 }
 
 #[test]
