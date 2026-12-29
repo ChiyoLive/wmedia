@@ -19,6 +19,17 @@ The speed set supplies the first three streams. We added the short 7.1 conforman
 
 Linux used the standard harness. On M1 a separate experiment sampled the user and system CPU time of FFmpeg's named decoder thread every millisecond with `proc_pidinfo`. We used the last sample before the thread exited, which can miss its last fraction of work. The wmedia driver timed its session calls as usual. A rolling one-second load check kept the 0.8-core start and 1.0-core trial limits. The same method applies to the [Opus comparison through FFmpeg](opus.md#official-vectors-on-three-cpus). The [thread timer](../../../tools/common/threads.py) now includes this method. The figures above remain the original experiment.
 
+## The decoder of Windows
+
+`mf::AacDecoder` calls the decoder that comes with Windows 11 (build 26300). `bench audio dec aac check --set conformance --backend mf` gave these results on 2026-12-29. A speed is still to be recorded.
+
+- Windows refuses 155 of the 228 streams, nearly all because a program config element describes their channels. The rest have more than six channels.
+- 67 streams match within the limits of the standard. The six streams `al_sbr_sr_*_fsaac*` have an SNR of 32 to 42 dB. The spectrum in octaves agrees with the right output within 0.01 dB there. Our decoder meets the limits on all of them.
+- In `openarena-aac-48k`, which begins in the middle of a recording, only the first unit differs.
+- Mono HE-AAC comes out with two equal channels if the core has 24 kHz or less. The bench compares one of them.
+- Windows hides damage. Packets with random bytes or a missing end still gave sound. An empty packet was the only one that failed, and afterwards the decoder refused everything until a flush.
+- Each block comes one packet late.
+
 ## AAC-LC surround on x86-64
 
 The 39-packet `al21_48` reached only 74% of FFmpeg after the portable changes below. On a fresh GCP run the same build reached 76%. Sampling that build on the AMD EPYC 7B13 attributed 42% of the 5.1 time and 47% of the 7.1 time to the transform.

@@ -62,8 +62,9 @@ class DecodeTests(unittest.TestCase):
         row = ROW | {"needs": "picture_size"}
         with patch.object(decode, "wmedia", child(err="frames=0\ndamaged=0\nunsupported=x\n")):
             self.assertEqual(decode.problem(self.args, row, 1), "rejected: x")
-            self.args.backend = "d3d12"
-            self.assertEqual(decode.problem(self.args, row, 1), "")
+            for backend in ("d3d12", "mf"):
+                self.args.backend = backend
+                self.assertEqual(decode.problem(self.args, row, 1), "")
 
     def test_damage_only_reports_crashes(self):
         for code, text in ((0, ""), (3, "failed")):
@@ -186,7 +187,7 @@ class DecodeTests(unittest.TestCase):
         copy = {"download_p50": 1.25, "download_p95": 2.}
         with patch.object(decode, "wmedia", child(err="frames=4\ndownload_p50_ms=1.25\ndownload_p95_ms=2\n")):
             self.assertEqual(decode.download(self.args, ROW, 1), copy)
-        for backend, count in (("software", 0), ("d3d12", 1)):
+        for backend, count in (("software", 0), ("d3d12", 1), ("mf", 0)):
             self.args.backend = backend
             with (patch.object(decode, "DECODERS", {"wmedia": lambda *_: OURS, "ffmpeg": lambda *_: OTHER}),
                   patch.object(decode, "repeated", lambda *_: ROW | {"frames": "20"}),

@@ -21,7 +21,7 @@ class DecodeTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.args = SimpleNamespace(bin="wmedia_bench", format="opus", root=self.root, rounds=1, save=False,
-                                    reference="ffmpeg", channels=2,
+                                    reference="ffmpeg", channels=2, backend="software", refused=(),
                                     machine="cpu", results=self.root / "history.csv")
         self.row = {"stream_id": "a", "codec": "opus", "frames": "1920", "stream_sha256": "1", "output_sha256": "2",
                     "mono_sha256": "3"}
@@ -157,6 +157,22 @@ class DecodeTests(unittest.TestCase):
                 self.assertEqual(decode.check(self.args, {name: row}), not text)
                 self.assertIn(text, out.getvalue())
                 self.assertEqual(Path(run.call_args.args[0][-1]).name, "2.s24")
+
+    def test_windows_may_refuse_a_layout_and_is_less_exact(self):
+        self.args.format, self.args.backend = "aac", "mf"
+        good = {"samples": "2048", "missing": "0", "largest": "900", "rms": "60", "bands_db": "0", "snr_db": "33"}
+        refusal = "packet 0 fails: this codec of Windows does not support more than six channels"
+        for name, code, err, text, refused in (("al_sbr_sr_24_2_fsaac24", 0, "", "", []), ("a", 0, "", "up to 900", []),
+                                               ("openarena-aac-48k", 0, "", "up to 900", []),
+                                               ("a", 1, refusal, "", ["a"]), ("a", 1, "no codec", "failed: no codec", [])):
+            row = self.row | {"stream_id": name, "codec": "aac", "frames": "2048", "mono_sha256": ""}
+            err = err or "\n".join(f"{k}={v}" for k, v in good.items())
+            with (self.subTest(name=name, err=err), redirect_stdout(StringIO()) as out,
+                  patch.object(decode.subprocess, "run", return_value=subprocess.CompletedProcess([], code, "", err)) as run):
+                self.assertEqual(decode.check(self.args, {name: row}), not text)
+                self.assertIn(text, out.getvalue())
+                self.assertEqual(self.args.refused, refused)
+                self.assertEqual(run.call_args.args[0][4:6], ["--backend", "mf"])
 
     def test_ffmpeg_gives_the_right_output_of_a_cut(self):
         self.args.format = "aac"

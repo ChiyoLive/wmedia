@@ -12,7 +12,7 @@ Decode one audio track from [MediaReader](../wmedia_format/README.md#open-a-file
 | `aac_dec`, `opus_dec` | Also decode this codec, together with `audio_file` |
 | `he_aac_dec` | Also decode SBR and parametric stereo (HE-AAC v1 and v2), together with `aac_dec` |
 
-No feature enables a codec or container that it does not name. A track whose decoder is missing returns `Unsupported` with the name of the feature.
+No feature enables a codec or container that it does not name. A track whose decoder is missing returns `Unsupported` with the name of the feature. [Another decoder](#other-decoders) needs none of these features.
 
 ```sh
 cargo run --release --locked -p wmedia --features audio_file,wave_demux --example audio_file -- speech.wav 24007
@@ -31,6 +31,23 @@ The [Matroska tests](tests/matroska.rs) cover AAC and Opus in MKV and Opus in We
 4. Every nonempty `PcmBlock` has a PTS in samples and reports the actual rate and channel count in `media()`. Check it before consuming each block. `frames()` counts samples per channel. `channel(i)` returns planar f32. `speakers(media)` gives the order, or `None` for an unknown layout. Mono stays mono and ordinary stereo is left, right.
 5. Rescale `MediaInfo::start` once into the playback clock, add the relative sample position and pass the **same absolute timestamp** to both reader and decoder. Seek after an explicit `scan()` and its next `Event::Info` if required. Rewinding to the origin always works. A target at or past the valid end produces no PCM. For gapless loops keep the downstream resampler alive across passes and round cumulative endpoints only.
 
+## Other decoders
+
+`FileDecoder::with_decoder(track, target, decoder)` takes any `Decoder` that turns the packets of the track into `PcmBlock`. This is how a program plays AAC with the [decoder of Windows](../wmedia_hw/README.md#aac) and without `aac_dec`:
+
+```rust,ignore
+let codecs = wmedia::hw::mf::probe()?;
+let codec = codecs.iter().find(|c| c.kind == CodecKind::AacDecoder).ok_or("no AAC decoder")?;
+let decoder = wmedia::hw::mf::AacDecoder::new(codec)?;
+let mut sound = FileDecoder::with_decoder(&track, target, decoder)?;
+```
+
+- Trimming, seeks and the delay of HE-AAC work as with the built-in decoders. In our tests both gave the same ranges of samples for AAC-LC and HE-AAC, from the start and after seeks.
+- The decoder returns at most one block for each packet, in the same order and with the timestamp of the packet. It may return it later.
+- `last_trim` changes in `receive` instead of `send`, and `receive` can return `Output::Pending` if the decoder does. `wait` and `set_waker` reach the decoder.
+- If the decoder fails, the error is `Error::Decoder`, and `decoder_error` returns its own error.
+- Nothing chooses between this and a built-in decoder. `FileDecoder::new` always uses the built-in one.
+
 ## Time and trimming
 
 `last_trim()` describes the most recent decoded block including any empty intersection. At the actual sample rate its range is the packet PTS minus `delay`, followed by the decoded sample count. The kept range intersects this with the file's presentation bounds, the seek target and any packet padding. Empty intersections produce no PCM. **Consume the entire returned block once.** Never apply edits, padding or a codec delay again.
@@ -44,7 +61,7 @@ The [Matroska tests](tests/matroska.rs) cover AAC and Opus in MKV and Opus in We
 - FLV and MPEG-TS sound comes [aligned to the codec clock](../wmedia_format/README.md#open-a-file) from `MediaReader`, too. A file keeps its first time, for example sample 2,208 for sound that starts at 46 ms. FLV signals neither encoder priming nor padding, so complete AAC units remain.
 - MP4/M4A uses the edit list as mapped onto packet timestamps by the reader. An empty edit can place the first sound after file start. The duration of an AAC unit can shorten its last block even without an edit. A movie edit extending beyond the samples does not add PCM. An LC unit starting at −100 in a 48 kHz track valid from zero delivers 924 of its 1,024 frames.
 - With `he_aac_dec`, use the PCM rate and channels, which may differ from the core. The file decoder subtracts only the extra SBR filter delay (962 output frames at double rate, 481 at core rate) and drains that delay at EOF. For a first doubled unit at zero it keeps [0,1086) of [−962,1086). The next starts at 1086. If in-band SBR is detected later, the first compensated block starts no earlier than the switch. For example, 108,544 frames at 16 kHz end at sample 217,088 on the new 32 kHz clock. A decoder must never return the same 962 samples of time twice. Encoder priming and file edits still apply. For a known producer whose edit already includes this whole filter delay, choose `with_sbr_delay_in_edit()`. The edit duration alone cannot identify such a producer. Without the feature explicit HE configurations return `Unsupported`, while implicit extensions in LC packets leave only the LC core.
-- In a build with `aac_dec` and `he_aac_dec`, MP4/fMP4 seeks replay a track with declared SBR or with a core at or below 24 kHz from its first packet. The latter may contain implicit extensions. This restores rare PS headers, filter state and channel changes with bounded working memory. Cost can grow linearly with the target, including for low-rate LC. Host cancellation can stop between packets. Ordinary 44.1/48 kHz LC keeps indexed short preroll.
+- In a build with `aac_dec` and `he_aac_dec`, or with `aac_mf_dec` on `wmedia`, MP4/fMP4 seeks replay a track with declared SBR or with a core at or below 24 kHz from its first packet. The latter may contain implicit extensions. This restores rare PS headers, filter state and channel changes with bounded working memory. Cost can grow linearly with the target, including for low-rate LC. Host cancellation can stop between packets. Ordinary 44.1/48 kHz LC keeps indexed short preroll.
 - AAC perceptual noise substitution uses the packet position relative to the presentation start. Replaying or seeking within a track reproduces the same noise without reading all the preceding packets. Other decoders can generate different noise for the same band energies.
 - Raw codec and transport sessions retain their original timing. In particular, decoding a packet alone does not apply file edits, and the ordinary AAC `finish()` adds no tail.
 

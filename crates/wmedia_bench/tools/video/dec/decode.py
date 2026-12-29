@@ -28,11 +28,16 @@ RECORDS = records.Records("decoder", ("decoder", "backend", "version", "stream_i
                           ("stream_id", "stream_sha256", "threads", "backend"), UNITS)
 # What FFmpeg calls the same way to decode. Its pictures stay on the GPU like ours.
 FFMPEG = {"software": [], **{name: ["-hwaccel", name + "va", "-hwaccel_output_format", name]
-                             for name in ("d3d12", "d3d11")}}
+                             for name in ("d3d12", "d3d11")},
+          # FFmpeg cannot call this decoder, so its own one stands next to it.
+          "mf": []}
+GPUS = ("d3d12", "d3d11")
 # What we have no software decoder for.
 GPU_ONLY = ("h265", "av1")
 # What no GPU backend decodes.
 SOFTWARE_ONLY = ("vp8",)
+# What Media Foundation decodes here.
+MF = ("h264",)
 # How often the longer of two runs decodes the same stream in a row.
 REPEAT = 5
 # Packets per second of a live source, and the threads that software has for it.
@@ -56,7 +61,7 @@ def wmedia(args, row, command, *rest, threads):
 
 
 def may_reject(args, row):
-    """Only GPUs have limits for the size."""
+    """Only our own decoders have no limits for the size."""
     return bool(row["needs"]) and (args.backend != "software" or row["needs"] != "picture_size")
 
 
@@ -99,7 +104,7 @@ def check(args, rows):
 
     bad = 0
     # A GPU has one or two decoders, whatever the processor can do.
-    workers = max(1, process.available_cpus() // 2) if args.backend == "software" else 3
+    workers = 3 if args.backend in GPUS else max(1, process.available_cpus() // 2)
     with ThreadPoolExecutor(workers) as pool:
         for (row, threads), text in zip(jobs, pool.map(run, jobs), strict=True):
             if text:
@@ -231,7 +236,7 @@ def measure(args, version, row, threads):
             result = records.difference(result, *longer, [int(r["frames"]) for r in lengths], ("first_frame",))
         if decoder == records.OURS and (args.backend != "software" or threads == LIVE_THREADS):
             result |= cpu_load.alone(cpu, lambda: live(args, row, threads))
-        if decoder == records.OURS and args.backend != "software":
+        if decoder == records.OURS and args.backend in GPUS:
             result |= cpu_load.alone(cpu, lambda: download(args, row, threads))
         rows += RECORDS.rows(args, version, result, decoder=decoder, backend=args.backend, stream_id=row["stream_id"],
                              stream_sha256=row["stream_sha256"], threads=str(threads),
@@ -349,7 +354,7 @@ def perform(args):
                 args.backend = "software"
             dual.validate(args)
         elif args.reference not in (None, "ffmpeg") or args.csv or args.require_target:
-            raise ValueError("GPU comparisons use FFmpeg only")
+            raise ValueError("only the software decoder has other references than FFmpeg")
         else:
             args.reference = "ffmpeg"
     if args.damage is not None and args.action != "check":
@@ -362,7 +367,7 @@ def perform(args):
     default = "1" if args.backend != "software" else "1,4,8,all" if args.action == "speed" else "1,4"
     args.threads = args.threads or thread_counts(default)
     if args.backend != "software" and args.threads != [1]:
-        raise ValueError("a GPU decodes without threads")
+        raise ValueError("only the software decoder takes threads")
     return {"check": check, "speed": speed}[args.action](args, selection.checked_streams(args, codec=args.codec))
 
 
@@ -372,7 +377,8 @@ def main(argv, prog, codec):
     if codec in ("vp8", "vp9"):
         dual.options(parser, "libvpx")
     parser.set_defaults(codec=codec)
-    backends = [name for name in FFMPEG if codec not in (GPU_ONLY if name == "software" else SOFTWARE_ONLY)]
+    without = {"software": GPU_ONLY, **dict.fromkeys(GPUS, SOFTWARE_ONLY)}
+    backends = [name for name in FFMPEG if (codec in MF if name == "mf" else codec not in without[name])]
     default = "default software" if "software" in backends else "required to measure"
     parser.add_argument("--backend", choices=backends, help=f"{default}, reports include all backends")
     parser.add_argument("--threads", type=thread_counts, help="for example 1,4,8,all. Only for software")

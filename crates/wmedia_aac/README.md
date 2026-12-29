@@ -2,7 +2,7 @@
 
 The description of AAC streams, shared by encoders, decoders and containers. This crate has no platform or IO dependencies. The encoder and the decoder are in `wmedia_audio`.
 
-`AudioSpecificConfig` reads and writes the initialization data of raw AAC access units (ISO/IEC 14496-3, 1.6.2.1) for the Main, LC, SSR and LTP object types. It understands both ways to signal SBR and parametric stereo, and program config elements with up to eight channels. `speakers` lists the channels of the decoded sound, and `elements` the parts of an access unit. Height speakers and the error resilient object types return an error.
+`AudioSpecificConfig` reads and writes the initialization data of raw AAC access units (ISO/IEC 14496-3, 1.6.2.1) for the Main, LC, SSR and LTP object types. It understands both ways to signal SBR and parametric stereo, and program config elements with up to eight channels. `speakers` lists the channels of the decoded sound, and `elements` the parts of an access unit. `silence` writes an access unit without sound, which pushes the last samples out of a decoder. Height speakers and the error resilient object types return an error.
 
 ```rust
 use wmedia_aac::{Aac, AudioSpecificConfig};

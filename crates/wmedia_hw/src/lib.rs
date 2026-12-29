@@ -1,6 +1,9 @@
 // Its examples need these features, so other builds do not test them.
 #![cfg_attr(
-    any(not(doctest), all(feature = "h264_nvenc", feature = "h264_dxva")),
+    any(
+        not(doctest),
+        all(feature = "h264_nvenc", feature = "h264_dxva", feature = "h264_mf_enc")
+    ),
     doc = include_str!("../README.md")
 )]
 
@@ -13,6 +16,18 @@
 pub mod d3d;
 #[cfg(all(windows, target_pointer_width = "64", feature = "dxva"))]
 pub mod dxva;
+// Parts of it serve only some of the codecs.
+#[cfg(all(windows, target_pointer_width = "64", feature = "mf"))]
+#[cfg_attr(
+    not(all(
+        feature = "aac_mf_dec",
+        feature = "aac_mf_enc",
+        feature = "h264_mf_dec",
+        feature = "h264_mf_enc"
+    )),
+    allow(dead_code, unused_imports)
+)]
+pub mod mf;
 #[cfg(all(windows, target_pointer_width = "64", feature = "h264_nvenc"))]
 pub mod nvenc;
 /// The version of the `windows` crate whose types appear in this interface.
@@ -35,6 +50,14 @@ const _: () = {
     movable::<dxva::Vp9Decoder>();
     #[cfg(feature = "av1_dxva")]
     movable::<dxva::Av1Decoder>();
+    #[cfg(feature = "aac_mf_dec")]
+    movable::<mf::AacDecoder>();
+    #[cfg(feature = "aac_mf_enc")]
+    movable::<mf::AacEncoder>();
+    #[cfg(feature = "h264_mf_dec")]
+    movable::<mf::H264Decoder>();
+    #[cfg(feature = "h264_mf_enc")]
+    movable::<mf::H264Encoder>();
     #[cfg(feature = "h264_nvenc")]
     movable::<nvenc::Nvenc>();
     #[cfg(feature = "h264_nvenc")]

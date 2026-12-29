@@ -16,7 +16,7 @@ STREAM = encode.Input("bunny-60", "1" * 64, Path("a.h264"), 480, Fraction(60))
 CLIP = encode.Input("freedoom-long", "2" * 64, Path("b.yuv"), 960, Fraction(60), "1920x1080")
 SMALL = encode.Input("mini-metro-long", "3" * 64, Path("c.yuv"), 960, Fraction(60), "1280x716")
 INPUTS = {i.name: i for i in (STREAM, CLIP, SMALL)}
-GPUS = encode.BACKENDS[1:]
+GPUS = encode.BACKENDS[1:3]
 DRIVER = "frames={0}\nseconds={1}\nfirst_packet_ms=20\nlatency_p50_ms=3\nlatency_p95_ms=5\nlatency_p99_ms=6\n"
 
 
@@ -35,7 +35,7 @@ def execute(cmd):
 class EncodeTests(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(bin="bin", rounds=2, save=True, machine=None, settings=["live"], input=None,
-                                    backend=list(encode.BACKENDS), action="speed", threads="8", slices=None,
+                                    backend=["software", *GPUS], action="speed", threads="8", slices=None,
                                     ffmpeg_encoder="ffmpeg", vmaf_step=5, split=None, set=None)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -67,6 +67,38 @@ class EncodeTests(unittest.TestCase):
                                     ("recording", "crf=27"))})
         self.assertRaisesRegex(ValueError, "no input fits", self.cases, backend=["nvenc-d3d12"], input=[CLIP.name])
 
+    def test_the_encoders_of_windows(self):
+        self.patch(encode, "inputs", lambda args: {i.name: i for i in (CLIP, SMALL)})
+        found = self.cases(backend=list(encode.MF), settings=list(encode.SETTINGS))
+        # Each is compared with itself, and none takes encoded streams.
+        self.assertEqual({(c.source.name, c.settings, c.point, c.backends) for c in found}, {
+            (name, settings, encode.MF_POINT, (backend,)) for name in (CLIP.name, SMALL.name)
+            for settings in ("live", "recording") for backend in encode.MF})
+        for case in found:
+            ours, theirs = (" ".join(map(str, c)) for c in (encode.wmedia(self.args, case, case.backends[0]),
+                                                             encode.ffmpeg(case, 5)))
+            self.assertIn("--quality 70", ours)
+            self.assertIn(f"h264_mf -hw_encoding {int(case.backends == ('mf-hardware',))}", theirs)
+        def run(args, case, backend, frames):
+            return {"kbps": 900 if backend else 1000, "psnr": 40}
+        with patch.object(encode, "encoded", run), redirect_stdout(StringIO()) as out:
+            self.assertFalse(encode.check(self.args, self.cases(backend=list(encode.MF), settings=["live"], input=[CLIP.name])))
+        # Only the encoder on the processor has settings that FFmpeg cannot reach.
+        self.assertIn("on mf-hardware has -10.0% bytes", out.getvalue())
+        self.assertIn("1 of 2 streams are wrong", out.getvalue())
+
+    def test_the_encoders_of_windows_have_a_report_of_their_own(self):
+        with (patch.object(encode, "execute", execute), patch.object(encode, "check", return_value=True),
+              redirect_stdout(StringIO()) as out, redirect_stderr(StringIO())):
+            encode.speed(self.args, self.cases(backend=list(encode.MF), input=[CLIP.name]))
+            self.args.backend = list(encode.BACKENDS)
+            self.args.threads = None
+            self.assertTrue(encode.report(self.args))
+        self.assertIn("## Speed of the encoders of Windows", out.getvalue())
+        self.assertNotIn("NVENC", out.getvalue())
+        self.assertEqual({(r["encoder"], r["backend"]) for r in encode.RECORDS.read(self.args.results)},
+                         {(e, b) for e in ("wmedia", "ffmpeg") for b in encode.MF})
+
     def test_commands(self):
         gpu, clip, software = (self.cases(input=[i.name], backend=b, settings=["live"])[0]
                                for i, b in ((STREAM, GPUS), (CLIP, GPUS), (CLIP, ["software"])))
@@ -90,9 +122,9 @@ class EncodeTests(unittest.TestCase):
         self.assertIn("-g 59", theirs)
         self.assertNotIn("-stream_loop", theirs)
         self.assertIn("/123frames/high/g59/slices=6", case.protocol(self.args))
-        with self.assertRaisesRegex(ValueError, "only the longer NVENC"):
+        with self.assertRaisesRegex(ValueError, "only the longer trial"):
             encode.ffmpeg(case, 124)
-        with self.assertRaisesRegex(ValueError, "only the longer NVENC"):
+        with self.assertRaisesRegex(ValueError, "only the longer trial"):
             encode.run_wmedia(self.args, case, "software", 124, {})
         gpu = encode.replace(case, backends=("nvenc-d3d11",), settings="live", point=encode.QP)
         self.assertIn("-stream_loop", encode.ffmpeg(gpu, source.frames * encode.REPEAT))

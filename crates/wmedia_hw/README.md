@@ -2,9 +2,9 @@
 
 Opt-in platform codec adapters. No global backend selection policy.
 
-Available now, on 64-bit Windows: H.264 encoding with NVENC, and decoding of H.264, H.265 (HEVC), VP9 and AV1 through Direct3D 12 and Direct3D 11. On other targets the crate is empty. VideoToolbox and WebCodecs are planned.
+Available now, on 64-bit Windows: H.264 encoding with NVENC, decoding of H.264, H.265 (HEVC), VP9 and AV1 through Direct3D 12 and Direct3D 11, and the H.264 and AAC codecs that come with Windows through Media Foundation. On other targets the crate is empty. VideoToolbox and WebCodecs are planned.
 
-Each codec has a feature and none is on by default: `h264_nvenc`, `h264_dxva`, `h265_dxva`, `vp9_dxva` and `av1_dxva`. Without any of them the crate has only the devices and textures of Direct3D. `dxva::Gpu` and `dxva::Format` list only the enabled codecs.
+Each codec has a feature and none is on by default: `h264_nvenc`, `h264_dxva`, `h265_dxva`, `vp9_dxva`, `av1_dxva`, `h264_mf_enc`, `h264_mf_dec`, `aac_mf_enc` and `aac_mf_dec`. Without any of them the crate has only the devices and textures of Direct3D. `dxva::Gpu`, `dxva::Format` and `mf::CodecKind` list only the enabled codecs.
 
 ## Direct3D
 
@@ -176,6 +176,8 @@ The driver has the last word. Some limits have no capability to ask for, and the
 
 One build supports three versions. `Nvenc::open` takes the newest one the driver has, and `Nvenc::open_with` a chosen one.
 
+While a session opens, the driver accepts only one version in the whole process. This crate therefore opens sessions one at a time, also those inside the hardware encoder of Media Foundation. It cannot do that for other libraries in the process that use NVENC.
+
 | Version | First Windows driver | Adds for H.264 |
 |---|---|---|
 | 12.2 | 551.76 | |
@@ -237,6 +239,84 @@ cargo test -p wmedia_hw --all-features --release --lib -- --ignored --test-threa
 The tests of the encoder have run on an RTX 3060 with driver 610.88, forcing each of the three interface versions. No older driver and no other GPU has been tried. That GPU has no 10-bit or 4:2:2 H.264, no monochrome coding, no hierarchical B references and no block statistics, so these settings are only checked for a correct refusal, or not at all.
 
 The benchmark [compares speed and delay](../wmedia_bench/README.md#follow-the-encoders) with FFmpeg.
+
+## Media Foundation
+
+`mf` uses the codecs that are installed in Windows, so a program needs no H.264 or AAC implementation of its own. This does not settle whether it needs a patent license. Make [your own assessment](../../README.md#license-and-intellectual-property).
+
+| Feature | Type | Codec |
+|---|---|---|
+| `h264_mf_dec` | `mf::H264Decoder` | Decoder of Windows on the processor |
+| `h264_mf_enc` | `mf::H264Encoder` | Encoder of Windows on the processor, and those of the GPU vendors |
+| `aac_mf_dec` | `mf::AacDecoder` | AAC-LC and HE-AAC |
+| `aac_mf_enc` | `mf::AacEncoder` | AAC-LC |
+
+They implement the same traits as the software codecs of wmedia and take and return the same packets, frames and blocks in host memory.
+
+```rust,no_run
+# #[cfg(all(windows, target_pointer_width = "64"))]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use wmedia_core::{TimeBase, Video};
+use wmedia_hw::mf::{CodecKind, H264Config, H264Encoder, RateControl, probe};
+
+let codecs = probe()?;
+for codec in &codecs {
+    println!("{:?} {} {}", codec.kind, codec.name, if codec.hardware { "GPU" } else { "CPU" });
+}
+// The application or its user chooses.
+let codec = codecs.iter().find(|c| c.kind == CodecKind::H264Encoder && c.hardware).ok_or("none")?;
+let mut config = H264Config::new(RateControl::Cbr { bitrate: 6_000_000, vbv_size: None });
+config.keyframe_interval = 120;
+let size = Video::new(1920, 1080).unwrap();
+let time_base = TimeBase::new(1, 60).unwrap();
+let encoder = H264Encoder::new(codec, config, size, time_base, time_base)?;
+# Ok(())
+# }
+# #[cfg(not(all(windows, target_pointer_width = "64")))]
+# fn main() {}
+```
+
+- **Choice.** `probe` lists the installed codecs and tells which run on a GPU. Every codec opens only with an entry of this list. Nothing switches to another codec, neither here nor between these and the software codecs of wmedia.
+- **Windows N.** These editions have no Media Foundation without the optional Media Feature Pack. The libraries are loaded at run time, so a program starts there too, and `probe` returns `Error::Missing`.
+- **Waiting.** The encoders of the GPU vendors work in the background and wake the waker. The other codecs do their work inside `send` and `receive`.
+- **Only host memory.** Textures as input of a hardware encoder are not supported. Use [`nvenc`](#nvenc) or [`dxva`](#decoding) to keep pictures on the GPU.
+
+### H.264 decoder
+
+It decodes progressive 8-bit video with 4:2:0 chroma from 48×48 to 4096×2304 pixels, starts at the same pictures as the software decoder and refuses other streams by name. All 101 supported ITU-T streams match in every sample and in the order of their pictures.
+
+- `H264DecoderConfig::low_latency` is on by default and returns each frame as soon as the display order allows. Without it Windows kept about 40 frames in our tests and was about three times as fast.
+- Windows hides lost pictures without telling. The decoder follows `frame_num` and marks the frames after a loss as damaged. Wrong data inside a slice is only marked if Windows reports it.
+- After a jump to a picture that is not an IDR picture, frames that lie before it in display order are missing. The software decoder returns them as damaged.
+
+### H.264 encoder
+
+`H264Config` has the profile, rate control, keyframe interval, up to two B pictures, low latency, effort and color tags. A setting that the chosen encoder does not have is an error. Only the software encoder of Windows and the one of an RTX 3060 have been tried.
+
+- **Changing the bitrate.** `set_bitrate` works only with `RateControl::Cbr`. With both other bitrate modes both encoders accepted a new value and ignored it, so the library returns an error.
+- **Quality** has a scale of its own in each encoder. Compare them by their results.
+- **Low latency** is on by default. Otherwise the software encoder keeps 17 to 19 pictures. With low latency it cuts each picture into several slices.
+- **B pictures** need the software encoder here. NVIDIA's has no such setting and refuses them.
+- **Color tags.** The encoders write none, so the library adds them to the parameter sets of the stream.
+- **Size.** Both dimensions must be even. NVIDIA's encoder refuses very small pictures and more than 4096 pixels in width.
+
+### AAC
+
+- The **decoder** takes mono to 5.1. It refuses channel layouts from a program config element, which some files with uncommon layouts use, and more than six channels. It returns a block one packet late, so call `finish` at the end.
+- HE-AAC in mono can come out with two equal channels. `PcmBlock::media` tells the layout of each block.
+- It hides most damaged packets without telling. Only an empty packet and a failure of Windows return `Error::Damaged`.
+- The sound matches ours within the limits of the standard on the supported ISO streams, except for six HE-AAC streams with 32 to 42 dB of SNR.
+- The **encoder** takes mono and stereo at 44.1 or 48 kHz with 96, 128, 160 or 192 kbit/s. For 5.1 the rates are 576, 768, 960 and 1152 kbit/s. Any other rate is an error. `PRIMING` is the number of samples before the input, as with our encoder.
+
+To play files with the decoder of Windows, pass it to [`FileDecoder::with_decoder`](../wmedia_audio_file/README.md#other-decoders).
+
+The benchmark compares the codecs with FFmpeg. See the notes on [H.264](../wmedia_bench/research/video/enc/windows/media_foundation.md) and [AAC](../wmedia_bench/research/audio/dec/aac.md#the-decoder-of-windows).
+
+The tests need the codecs of Windows:
+
+```sh
+cargo test -p wmedia_hw --all-features --release --lib -- --ignored mf:: --test-threads 2
+```
 
 ## Notices
 

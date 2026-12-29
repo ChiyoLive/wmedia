@@ -4,6 +4,8 @@ Changes that break commands, file formats or measuring rules of this harness. It
 
 ## Unreleased
 
+- The codecs of Windows are new backends: `video dec h264 --backend mf`, `video enc h264 --backend mf-software` and `mf-hardware`, and `--backend mf` of `audio dec aac` and `audio enc aac`. `wmedia_bench` has the same names, and `enc h264 run` the option `--quality` for them. Earlier records and commands are not affected.
+- `wmedia_bench dec aac` ends each repetition with the end of the stream, because a decoder can return its last block only there.
 - Features now use underscores: `he-aac` is `he_aac_dec`, `residual-stats` is `residual_stats` and `scale-candidates` is `scale_candidates`. `file_audio` prints `he_aac_dec=` in its first line.
 - `video scale` defaults to `--reference portable`. Version 3 compares output with the common `fearless_simd` implementation. The native control remains libyuv. `--reference scalar` is available only to read historical v1 reports. Native v2 results retain their original error reference. Rebuild `scale_cpu` before use.
 

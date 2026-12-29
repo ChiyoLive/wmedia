@@ -28,7 +28,7 @@ Use the `bench` function above for the examples below. The runner verifies the s
 | `references` | `libopus`, `libvpx`, `libyuv` or all by default | [`sync`, `status`](#manage-native-references) |
 | `file` | [Original files](#file-playback) from `av.file.csv` | `check`, `speed`, `report` |
 | `video scale` | [Generated 1080p patterns](#cpu-pixel-conversion) | `check`, `speed`, `report` |
-| `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
+| `video enc h264` | Video from `av.enc.csv`, or H.264 streams for NVENC. `--backend mf-software` and `mf-hardware` run the encoders of Windows | `check`, `speed`, `quality`, `report`, [product runs and diagnostics](#compare-against-the-reference-encoders) |
 | `video dec h264` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 | `video dec vp8`, `video dec vp9` | Streams of the format from `av.dec.csv` | `check`, `speed`, `report` |
 | `video dec h265`, `video dec av1` | Streams of the format from `av.dec.csv`, only with `--backend d3d12` or `d3d11` | `check`, `speed`, `report` |
@@ -226,6 +226,7 @@ bench video dec h265 speed --set speed --backend d3d12 --save
 - **Other programs.** For eight CPUs the preflight limit is 0.8 busy cores and the trial limit is one. The limits scale with the CPU count. On macOS a rolling one-second window detects quiet intervals. After interference the tool cools down for ten seconds, discards the measurement without looking at its speed and retries up to ten trials. Single-control `--save` keeps each finished point. Dual comparisons save the whole selection together.
 - **Formats.** Each format is a component of its own with its own reports. H.265 and AV1 have no decoder in software, so `check` and `speed` require a `--backend`. VP8 has only one in software.
 - **On a GPU** the pictures of both programs stay in its memory. The goal is the same speed, because both wait for the same hardware.
+- **The decoder of Windows** is the backend `mf` of H.264. FFmpeg cannot call it, so its own decoder in software stands next to it. This tells what an application gives up or gains when it uses the codec of the system. It runs with its low latency, and Windows chooses the threads.
 - **Records.** The [decoder archive](research/video/dec/results.csv) retains earlier measurements. Use `--save` for a new measurement series.
 
 | Metric | Meaning |
@@ -279,6 +280,13 @@ This follows the encoder from commit to commit. The [full comparison](#compare-a
 - **The reference is always FFmpeg with Direct3D 11**, because its `h264_nvenc` takes no pictures from Direct3D 12. With Direct3D 11 the goal is the same speed. Direct3D 12 is slower in the driver of NVIDIA, see the [notes](research/video/enc/windows/nvenc.md).
 - **Speed and CPU time** are measured as for decoders on a GPU, from one full input and five repetitions. Stream trials include decoding.
 - **Driver updates** share the same GPU series, so `report` shows if it made us slower. The [results](research/video/enc/results.csv) name the GPU and its driver.
+
+### Encoders of Windows
+
+- **Backends.** `mf-software` is the encoder of Windows on the processor, `mf-hardware` the first one that a GPU vendor has registered. They take raw clips from memory. Run `bench video enc h264 check --backend mf-software --backend mf-hardware --input mini-metro-long`.
+- **Settings.** `live` has no B pictures and low latency. `recording` has two on the processor and none on the GPU, because NVIDIA's encoder has no such setting. Both use the quality 70 and a keyframe every 120 pictures. The scale of the quality is different in each encoder.
+- **The reference is the same encoder in FFmpeg**, `h264_mf`. On the GPU the streams may differ by 1% in size and 0.1 dB in PSNR. On the processor FFmpeg can switch on neither CABAC nor low latency, so there the size may be 20% smaller to 5% larger, and the speeds are not of quite the same work.
+- **Speed** is measured as for NVENC.
 
 ### What is measured
 
@@ -352,12 +360,15 @@ bench audio enc aac speed --input triangle-roll --save
 bench audio enc aac quality --input triangle-roll --save
 bench audio enc aac quality --input synthetic --bitrate 128000
 bench audio enc aac quality --file sample.wav --encoder aac_mf --bitrate 128000
+bench audio enc aac speed --input triangle-roll --backend mf --save
 bench audio enc aac report
 ```
 
 - **Speed.** Only the selected clips, concatenated in lock order, once and five times at 128 kbit/s by default. The combined input ID and byte hash identify the exact selection. As for the decoders, the difference leaves out the start and only a quiet machine counts. `realtime` is seconds of sound per second, `cpu` the CPU time in ms per second of sound. `report` fails when the speed relative to FFmpeg drops by more than 5%.
 - **Quality.** Each selected clip runs separately at 96, 128 and 192 kbit/s by default. `--input synthetic` generates clicks and plucked strings. The [ear model](src/audio/ear.rs) reports noise-to-mask ratios in decibels. Lower is better. `typical` is the usual frame, `worst5` the level that 5% of the frames exceed, `disturbed` the percentage of frames with a clearly audible band, and the `transient` metrics use short windows to expose pre-echo. `report` fails when one of the ratios is more than 0.1 dB higher than in our last record.
-- **Limits.** The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The version 1 archive includes validation audio. Use development inputs for new trials. Only the built-in FFmpeg AAC reference and reproducible inputs can be saved.
+- **Limits.** The model follows parts of BS.1387 but is not PEAQ and was not checked against listeners. Use it to compare encoders and versions, then listen. The version 1 archive includes validation audio. Use development inputs for new trials. Only the reference that belongs to the backend and reproducible inputs can be saved.
+
+With `--backend mf` our side runs the encoder of Windows, and FFmpeg calls the same one as `aac_mf`. Its records have a report of their own. It takes 96, 128, 160 or 192 kbit/s.
 
 The [AAC notes](research/audio/enc/aac.md) have the results, and [results.csv](research/audio/enc/results.csv) holds the original records.
 
@@ -385,6 +396,7 @@ bench audio dec aac report
 - **Streams with substituted noise** cannot match sample by sample, because every decoder makes up its own noise. For those, `check` compares the energy in each octave and allows 0.1 dB.
 - **The goal is 90% of the speed of FFmpeg.**
 - **Speed** compares time inside our session calls with CPU time on FFmpeg's AAC decoder thread. Our driver resets the session between repetitions, because HE-AAC data does not continue from the end of a stream to its start. FFmpeg gets one long Matroska file.
+- **The decoder of Windows** runs with `--backend mf` and has a report of its own. FFmpeg cannot call it, so its own `aac` stands next to it. `check` counts the streams that Windows refuses and allows 32 dB for the six HE-AAC streams where it is less exact. `speed` needs inputs that it takes, for example `openarena-aac-48k`.
 
 See the [notes](research/audio/dec/aac.md).
 

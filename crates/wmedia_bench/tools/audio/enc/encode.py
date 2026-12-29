@@ -55,6 +55,8 @@ class Format(NamedTuple):
     speed_bitrate: int
 
 
+# The encoder of Windows, which FFmpeg can call too.
+MF = "aac_mf"
 FORMATS = {
     "aac": Format("aac", 1024, 1024, (96_000, 128_000, 192_000), 128_000),
     "opus": Format("libopus", 960, 120, (64_000, 96_000, 128_000), 96_000),
@@ -128,7 +130,8 @@ def inputs(args, folder):
 def ours(args, source, bitrate, *rest):
     options = (["--application", "low-delay", "--channels", 2, "--frame-ms", 20,
                 "--rate-control", "constrained", "--complexity", 10] if getattr(args, "control", None) else [])
-    return [args.bin, "enc", args.format, "run", source, "--bitrate", bitrate, *options, *rest]
+    backend = ["--backend", "mf"] if args.backend == "mf" else []
+    return [args.bin, "enc", args.format, "run", source, "--bitrate", bitrate, *backend, *options, *rest]
 
 
 def theirs(args, source, bitrate, *rest):
@@ -392,7 +395,9 @@ def report(args):
 
     def selected(row):
         # The archive has only AAC and does not name it.
-        return (row["machine"] == machine and row.get("protocol", "aac").split("/")[0] == args.format
+        form, encoder, *_ = row.get("protocol", "aac/aac").split("/")
+        return (row["machine"] == machine and form == args.format
+                and (encoder == MF) == (args.backend == "mf")
                 and (not names or row["input_id"] in names or set(row["input_id"].split("+")) == set(names))
                 and (not args.bitrate or int(row["bitrate"]) in args.bitrate))
 
@@ -435,7 +440,7 @@ def perform(args):
         raise ValueError("--file is for standalone local trials only")
     if "synthetic" in (args.input or ()) and (args.split or len(args.input) != 1):
         raise ValueError("use --input synthetic by itself")
-    reference = FORMATS[args.format].reference
+    reference = MF if args.backend == "mf" else FORMATS[args.format].reference
     args.encoder = args.encoder or reference
     if args.save and args.encoder != reference:
         raise ValueError(f"use {reference} of FFmpeg to save records")
@@ -464,10 +469,13 @@ def main(argv, prog, form):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     driver.options(parser, quality=True, raw=True)
     opus_reference.options(parser, form)
-    parser.set_defaults(format=form)
+    parser.set_defaults(format=form, backend="software")
+    if form == "aac":
+        parser.add_argument("--backend", choices=("software", "mf"),
+                            help="our encoder by default, or that of Windows next to FFmpeg's aac_mf")
     parser.add_argument("--file", type=Path, action="append", help="first 30 seconds of a local file, repeatable")
     parser.add_argument("--bitrate", type=int, action="append", help="bits/s, repeatable except for speed")
-    parser.add_argument("--encoder", help=f"encoder of FFmpeg, by default {FORMATS[form].reference}")
+    parser.add_argument("--encoder", help=f"encoder of FFmpeg, by default {FORMATS[form].reference}, or aac_mf for Windows")
     parser.add_argument("--ear", type=Path, default=process.binary("examples/audio_quality"))
     parser.add_argument("--jobs", type=int, default=max(1, process.available_cpus() // 2))
     parser.add_argument("--csv", type=Path, help="write a new local CSV for quality or dual speed")

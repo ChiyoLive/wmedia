@@ -29,7 +29,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据。�
 - MP4、fMP4、FLV 封装和 MP4、fMP4、MOV、MKV、WebM、MPEG-TS、FLV 解封装
 - 像素格式转换与缩放（yuv420p / nv12 / bgra / rgba）
 - 音频重采样、Opus 编解码、纯 Rust 的 AAC-LC 编码器与 AAC 解码器（§8.2）
-- 平台硬件编解码后端（NVENC、D3D12、D3D11、VideoToolbox、WebCodecs）
+- 平台硬件编解码后端（NVENC、D3D12、D3D11、Media Foundation、VideoToolbox、WebCodecs）
 
 ### 1.3 支持平台
 
@@ -138,7 +138,7 @@ flowchart TD
 | `wmedia_audio_file` | 文件音轨解码与有效采样裁剪 | core, dsp, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC 编解码、可选的 HE-AAC 解码、混成立体声；之后加入重采样 | core, aac, dsp |
 | `wmedia_opus` | Opus 流描述、拆组包和可选的 SILK、Hybrid、CELT 编解码会话 | core，dsp（启用编解码时） |
-| `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1 |
+| `wmedia_hw` | 平台硬件后端：Direct3D 设备与纹理、NVENC、D3D12 和 D3D11 解码、Media Foundation、VideoToolbox、WebCodecs | core, h264, h265, vp9, av1, aac |
 | `wmedia` | 门面，按 feature 重新导出 | core，其余可选 |
 | `wmedia_bench` | 对比 OpenH264、x264、FFmpeg、libopus 和 libvpx 的性能、质量与一致性测试台（不发布） | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, audio_file, opus, format, scale |
 
@@ -147,7 +147,7 @@ flowchart TD
 二进制里包含哪些编解码器由应用决定，例如出于专利方面的考虑。全部 feature 见[完整列表](crates/wmedia/README.md#features)，划分规则如下：
 
 - 默认只编译 `wmedia_core`。每个编解码器和容器都需要显式启用。
-- 编解码器按方向和实现方式各有一个 feature：软件的 `h264_enc`、`h264_dec`，显卡的 `h264_nvenc`、`h264_dxva`。容器为 `<名称>_demux` 和 `<名称>_mux`。名称使用下划线，在门面和代码所在的 crate 中相同。
+- 编解码器按方向和实现方式各有一个 feature：软件的 `h264_enc`、`h264_dec`，显卡的 `h264_nvenc`、`h264_dxva`，调用系统编解码器的 `h264_mf_enc`、`h264_mf_dec`。容器为 `<名称>_demux` 和 `<名称>_mux`。名称使用下划线，在门面和代码所在的 crate 中相同。
 - feature 会带上自己需要的公共模块，例如 `hw`、`audio_file`，但不会带上别的编解码器或容器。
 - `he_aac_dec` 是对 `aac_dec` 的扩展，单独启用没有任何效果，也不会自动启用 `aac_dec`。
 - 公共模块只包含接口、流描述和头部解析。如果需要用到某个编解码器的代码，这部分代码放在所属 crate 的 feature 后面。
@@ -616,6 +616,9 @@ enc.request_idr();
 - VP9 和 AV1 的任何一帧都可以改变尺寸。这时纹理换成新尺寸，解码器对象保留，因为 NVIDIA 驱动把 VP9 的概率存在里面。AV1 的帧按规范始终带胶片颗粒，参考帧则不带，所以在 Direct3D 12 上这样的每一帧需要两张纹理。
 - 两套接口使用相同的图像参数，因此码流解析和参考帧管理共用，只有提交和纹理部分不同。NVIDIA 驱动在两套接口里都不提供 VP8，所以 VP8 用软件解码。
 - 不静默切换后端，也不静默修改设置。没有驱动、驱动过旧、设置不受支持、会话数已满、编码中途失败分别报告不同的错误，由应用决定如何处理。
+- 系统自带的编解码器：Windows 通过 Media Foundation 提供 H.264 和 AAC 的编码与解码，应用因此可以不编译软件实现。它们实现相同的会话 trait。`mf::probe` 列出已安装的编解码器，并标明是否在显卡上运行，由应用选择其中一项打开。Windows 的 N 版本没有 Media Foundation，所以在运行时加载。以后的 VideoToolbox 和 AudioToolbox 采用同样的方式，feature 命名如 `h264_vt_dec`。
+- Windows 没有报告的问题，由我们实测后拒绝。它的编码器在可变码率模式下会接受新码率却不生效，所以这时 `set_bitrate` 返回错误。解码器给第一帧的时间可能是推算出来的，因此我们按显示顺序确定它是哪一帧。
+- `wmedia_audio_file` 的 `FileDecoder::with_decoder` 接受任意解码会话，因此这个 crate 不依赖 `wmedia_hw`。
 - wasm：WebCodecs（`VideoEncoder`/`VideoDecoder`/`AudioEncoder`）。
 - 浏览器按具体配置异步探测 H.264 和 AAC。缺少支持时明确报告。wasm 性能以实测为准。平台发布前的许可评估见 §2。
 

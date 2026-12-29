@@ -23,6 +23,8 @@ mod sys_layout;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "h264_mf_enc")]
+pub(crate) use api::opening;
 pub use api::{ApiVersion, StructVersion, driver_api, functions};
 pub use config::*;
 pub use device::{Capabilities, Gpu, Nvenc, probe};

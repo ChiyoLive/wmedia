@@ -12,7 +12,11 @@ const CODE: &[(&str, &str, &[&str])] = &[
     ("wmedia_h264_enc", "", &["h264_enc"]),
     ("wmedia_h264_dec", "", &["h264_dec"]),
     ("wmedia_h264", "entropy", &["h264_enc", "h264_dec"]),
-    ("wmedia_h264", "decode", &["h264_dec", "h264_dxva"]),
+    (
+        "wmedia_h264",
+        "decode",
+        &["h264_dec", "h264_dxva", "h264_mf_dec"],
+    ),
     ("wmedia_h265", "decode", &["h265_dxva"]),
     ("wmedia_vp9", "decode", &["vp9_dec", "vp9_dxva"]),
     ("wmedia_av1", "decode", &["av1_dxva"]),
@@ -34,6 +38,10 @@ const CODE: &[(&str, &str, &[&str])] = &[
     ("wmedia_hw", "h265_dxva", &["h265_dxva"]),
     ("wmedia_hw", "vp9_dxva", &["vp9_dxva"]),
     ("wmedia_hw", "av1_dxva", &["av1_dxva"]),
+    ("wmedia_hw", "aac_mf_dec", &["aac_mf_dec"]),
+    ("wmedia_hw", "aac_mf_enc", &["aac_mf_enc"]),
+    ("wmedia_hw", "h264_mf_dec", &["h264_mf_dec"]),
+    ("wmedia_hw", "h264_mf_enc", &["h264_mf_enc"]),
     ("wmedia_format", "flac_demux", &["flac_demux"]),
     ("wmedia_format", "flv_demux", &["flv_demux"]),
     ("wmedia_format", "flv_mux", &["flv_mux"]),
@@ -168,6 +176,7 @@ fn features_build_alone() {
         "audio_file,aac_dec",
         "audio_file,opus_dec",
         "audio_file,he_aac_dec",
+        "audio_file,aac_mf_dec",
     ];
     let mut failed = Vec::new();
     for features in [""].into_iter().chain(features()).chain(pairs) {

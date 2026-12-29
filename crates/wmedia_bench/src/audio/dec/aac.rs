@@ -1,6 +1,6 @@
 //! Drives the AAC decoder. `tools/bench.py audio dec aac` measures it.
 use crate::Result;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use std::{
     fs,
     path::PathBuf,
@@ -9,8 +9,8 @@ use std::{
 use wmedia_aac::{Aac, AudioSpecificConfig};
 use wmedia_audio::aac::AacDecoder;
 use wmedia_core::{
-    Bytes, Decoder, Output, Packet, PacketFlags, PacketTiming, PcmBlock, Session, StreamDesc,
-    SubmitError, TimeBase,
+    Audio, Bytes, Decoder, Output, Packet, PacketFlags, PacketTiming, PcmBlock, Session,
+    StreamDesc, SubmitError, TimeBase,
 };
 
 /// What to do with the decoder.
@@ -22,12 +22,26 @@ pub enum Command {
     Compare(Compare),
 }
 
+/// Who decodes.
+#[derive(Clone, Copy, Default, Eq, PartialEq, ValueEnum)]
+enum Backend {
+    /// Our decoder
+    #[default]
+    Software,
+    /// Decoder of Windows. It returns mono HE-AAC as stereo
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    Mf,
+}
+
 /// What to decode.
 #[derive(Args)]
 pub struct Input {
     /// The AudioSpecificConfig and then the access units, each behind its
     /// length in four bytes, big-endian
     stream: PathBuf,
+    /// Who decodes
+    #[arg(long, value_enum, default_value = "software")]
+    backend: Backend,
 }
 
 /// Settings of [Command::Run].
@@ -71,32 +85,60 @@ fn split(mut file: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(parts)
 }
 
-fn decode(input: &Input, times: u32, mut output: impl FnMut(&PcmBlock)) -> Result<()> {
+fn decode(input: &Input, times: u32, output: impl FnMut(&PcmBlock)) -> Result<()> {
+    match input.backend {
+        Backend::Software => play(&mut AacDecoder::new(), input, times, output),
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        Backend::Mf => {
+            use wmedia_hw::mf;
+            let codecs = mf::probe()?;
+            let codec = codecs
+                .iter()
+                .find(|c| c.kind == mf::CodecKind::AacDecoder)
+                .ok_or("Windows has no AAC decoder")?;
+            play(&mut mf::AacDecoder::new(codec)?, input, times, output)
+        }
+    }
+}
+
+fn play<D>(
+    decoder: &mut D,
+    input: &Input,
+    times: u32,
+    mut output: impl FnMut(&PcmBlock),
+) -> Result<()>
+where
+    D: Decoder<Media = Audio, Frame = PcmBlock> + Session<Error: std::error::Error + 'static>,
+{
     let file = fs::read(&input.stream)?;
     let parts = split(&file)?;
     let (config, units) = parts.split_first().ok_or("the file is empty")?;
     let config = AudioSpecificConfig::read(config)?;
     let time_base = TimeBase::from_sample_rate(config.media().sample_rate);
     let stream = StreamDesc::for_codec::<Aac>(&config, time_base);
-    let mut decoder = AacDecoder::new();
     let (mut samples, mut media, mut inside) = (0, config.media(), Duration::ZERO);
+    // After the last unit a decoder can have some sound left.
+    let units: Vec<_> = units.iter().map(Some).chain([None]).collect();
     let all = (0..times).flat_map(|_| units.iter().enumerate());
     for (i, unit) in all {
         if i == 0 {
             // The end of a file does not fit in front of its start.
             decoder.reset()?;
         }
-        let packet = Packet {
+        let packet = unit.map(|unit| Packet {
             stream: stream.clone(),
             data: Bytes::copy_from_slice(unit),
             timing: PacketTiming::default(),
             flags: PacketFlags::default(),
-        };
+        });
         let begin = Instant::now();
-        decoder.send(packet).map_err(|e| match e {
-            SubmitError::Failed(_, e) => format!("packet {i} fails: {e}"),
-            _ => format!("packet {i} is not taken"),
-        })?;
+        match packet {
+            Some(packet) => decoder.send(packet).map_err(|e| match e {
+                SubmitError::Failed(_, e) => format!("packet {i} fails: {e}"),
+                _ => format!("packet {i} is not taken"),
+            })?,
+            None => decoder.finish()?,
+        }
         inside += begin.elapsed();
         loop {
             let begin = Instant::now();
@@ -110,7 +152,7 @@ fn decode(input: &Input, times: u32, mut output: impl FnMut(&PcmBlock)) -> Resul
             output(&block);
         }
     }
-    eprintln!("packets={}", units.len() as u64 * u64::from(times));
+    eprintln!("packets={}", (units.len() - 1) as u64 * u64::from(times));
     eprintln!("samples={samples}");
     eprintln!("sample_rate={}", media.sample_rate);
     eprintln!("channels={}", media.channels);
@@ -135,6 +177,14 @@ fn run_compare(compare: &Compare) -> Result<()> {
             side.extend_from_slice(block.channel(i.min(channels - 1)).unwrap_or_default());
         }
     })?;
+    // One channel twice, as the decoder of Windows returns it.
+    if compare.input.backend != Backend::Software
+        && let [left, right] = &ours[..]
+        && left == right
+        && expected.len() <= left.len()
+    {
+        ours.pop();
+    }
     let channels = ours.len();
     if channels == 0 || expected.is_empty() || !expected.len().is_multiple_of(channels) {
         return Err(format!("the right output does not have {channels} channels").into());

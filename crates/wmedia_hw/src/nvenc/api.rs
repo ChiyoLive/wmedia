@@ -3,7 +3,7 @@ use super::{Error, Status, sys};
 use std::{
     ffi::{CStr, c_void},
     fmt,
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
 use windows::{
     Win32::{
@@ -149,13 +149,18 @@ pub fn driver_api() -> Result<(u32, u32), Error> {
 /// Everything in this module is built on this table. Settings without a safe
 /// wrapper are reachable through it.
 pub fn functions(api: ApiVersion) -> Result<sys::NV_ENCODE_API_FUNCTION_LIST, Error> {
-    let _guard = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = opening();
     table(api)
 }
 
 /// The driver remembers the version of the last function table for the whole
 /// process. Opening a session with another version at that moment fails.
 static OPENING: Mutex<()> = Mutex::new(());
+
+/// Hold this while anything opens a session.
+pub(crate) fn opening() -> MutexGuard<'static, ()> {
+    OPENING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn table(api: ApiVersion) -> Result<sys::NV_ENCODE_API_FUNCTION_LIST, Error> {
     let driver = driver_api()?;
@@ -190,7 +195,7 @@ impl Handle {
     /// # Safety
     /// `device` must be a live Direct3D 11 or 12 device that outlives the session.
     pub unsafe fn open(api: ApiVersion, device: *mut c_void) -> Result<Self, Error> {
-        let _guard = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = opening();
         let table = table(api)?;
         let mut params = sys::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
             version: sys::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER.of(api),

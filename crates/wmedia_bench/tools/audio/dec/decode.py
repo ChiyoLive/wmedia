@@ -41,20 +41,32 @@ AAC_LIMITS = {"al_sbr_cm_96_5": 2.5}
 # more, and the last one filters the noise so strongly that single samples can be far apart.
 NOISE = ("al18_", "al19_", "minetest-aac-44k")
 NOISE_DB = 0.1
+# Who decodes and how its history is marked. FFmpeg cannot call the decoder of Windows, so its own one stands next to
+# both.
+BACKENDS = {"software": "", "mf": "/mf"}
+# Windows takes no layout from a program description and at most six channels.
+REFUSED = "this codec of Windows does not support"
 # Samples that the right outputs of some streams leave out at the start.
 DELAY = (0, 2 * aac.FRAME)
+# The decoder of Windows is less exact with some SBR streams and with a stream that begins in the middle of a file.
+MF_SNR = {"al_sbr_sr_": 32, "openarena-aac-48k": 50}
 
 
 def wmedia(args, command, *rest):
-    return list(map(str, [args.bin, "dec", args.format, command, *rest]))
+    backend = ["--backend", args.backend] if args.backend != "software" else []
+    return list(map(str, [args.bin, "dec", args.format, command, *backend, *rest]))
 
 
-def wrong_aac(row, result):
+def wrong_aac(row, result, backend="software"):
     if int(result["samples"]) - int(result["missing"]) != int(row["frames"]) or int(result["missing"]) not in DELAY:
         return f"gives {result['samples']} samples for {row['frames']}"
     if row["stream_id"].startswith(NOISE):
         return "" if float(result["bands_db"]) <= NOISE_DB else f"has noise that is {result['bands_db']} dB off"
     limit = AAC_LIMITS.get(row["stream_id"], AAC_LIMIT)
+    if backend == "mf":
+        for name, snr in MF_SNR.items():
+            if row["stream_id"].startswith(name) and float(result["snr_db"]) >= snr:
+                return ""
     if not (float(result["largest"]) <= limit and float(result["rms"]) <= AAC_RMS):
         return (f"differs by up to {result['largest']} steps of 16 bits, RMS {result['rms']}, "
                 f"SNR {result['snr_db']} dB")
@@ -81,16 +93,18 @@ def right_output(args, row, channels, folder):
 
 
 def problem(args, row, channels):
-    """Decode once and compare all samples. Return what is wrong, or nothing."""
+    """Decode once and compare all samples. Return what is wrong, an empty text, or None if Windows refuses it."""
     with tempfile.TemporaryDirectory() as folder:
         verify = ["--check-final-range"] if row.get("provider") == "opus" else []
         cmd = wmedia(args, "compare", *verify, streams.stream_path(row, args.root),
                      right_output(args, row, channels, Path(folder)), *(["--channels", channels] if channels else []))
         done = subprocess.run(cmd, capture_output=True, text=True)
     if done.returncode:
+        if args.backend == "mf" and REFUSED in done.stderr:
+            return None
         return f"failed: {done.stderr.strip()[-300:]}"
     result = process.values(done.stderr)
-    return wrong_opus(row, result, channels) if channels else wrong_aac(row, result)
+    return wrong_opus(row, result, channels) if channels else wrong_aac(row, result, args.backend)
 
 
 def check(args, rows):
@@ -101,8 +115,10 @@ def check(args, rows):
     for (row, channels), text in zip(jobs, found, strict=True):
         if text:
             print(row["stream_id"], *([f"with {channels} channels"] if channels else []), text)
-    bad = sum(map(bool, found))
-    print(f"{len(rows)} streams, {bad} of {len(jobs)} runs failed", flush=True)
+    bad, refused = sum(map(bool, found)), found.count(None)
+    print(f"{len(rows)} streams, {f'{refused} refused by Windows, ' if args.backend == 'mf' else ''}"
+          f"{bad} of {len(jobs)} runs failed", flush=True)
+    args.refused = [row["stream_id"] for (row, _), text in zip(jobs, found, strict=True) if text is None]
     return not bad
 
 
@@ -165,6 +181,8 @@ def speed(args, rows):
         threads.clock()  # Fails early where a thread cannot be timed.
     if not check(args, rows):
         raise ValueError("a wrong decoder has no speed")
+    if args.refused:
+        raise ValueError(f"cannot time streams that Windows refuses: {', '.join(args.refused)}")
     cpu = cpu_load.host()
     measured = []
     for name, row in rows.items():
@@ -191,7 +209,8 @@ def speed(args, rows):
         for side, runs in measured_sides.items():
             point += RECORDS.rows(args, version, records.middle(runs), decoder=side, stream_id=name,
                                   stream_sha256=row["stream_sha256"],
-                                  protocol=opus_reference.protocol(args, REFERENCE[args.format], layout, rate, count))
+                                  protocol=opus_reference.protocol(args, REFERENCE[args.format], layout, rate, count)
+                                  + BACKENDS[args.backend])
         # What is done stays if another program disturbs the rest.
         if args.save and args.reference != "both":
             RECORDS.append(args.results, point)
@@ -222,7 +241,8 @@ def table(rows):
 
 def report(args, rows):
     def wanted(row):
-        return (row["protocol"].split("/")[0] == args.format and opus_reference.matches(args, row)
+        return (row["protocol"].split("/")[0] == args.format
+                and row["protocol"].endswith("/mf") == (args.backend == "mf") and opus_reference.matches(args, row)
                 and (rows is None or row["stream_id"] in rows))
     if args.reference == "both":
         return dual.report(args, RECORDS, "libopus", wanted, rows)
@@ -241,5 +261,7 @@ def main(argv, prog, form):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     driver.options(parser, encoded=True)
     opus_reference.options(parser, form, decode=True)
-    parser.set_defaults(format=form)
+    parser.set_defaults(format=form, backend="software", refused=())
+    if form == "aac":
+        parser.add_argument("--backend", choices=BACKENDS, help="our decoder by default, or that of Windows")
     driver.run(parser, RESULTS, perform, argv)

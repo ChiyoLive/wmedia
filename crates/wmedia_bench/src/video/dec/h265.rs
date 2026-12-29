@@ -12,6 +12,8 @@ pub fn run(command: Command) -> Result<()> {
         Backend::D3d12 => super::run(gpu::hardware(Interface::D3d12)?, command),
         #[cfg(all(windows, target_pointer_width = "64"))]
         Backend::D3d11 => super::run(gpu::hardware(Interface::D3d11)?, command),
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        Backend::Mf => Err(super::ONLY_H264.into()),
     }
 }
 

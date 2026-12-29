@@ -67,6 +67,10 @@ wmedia_hw = { workspace = true, features = [
     "h265_dxva",
     "vp9_dxva",
     "av1_dxva",
+    "aac_mf_dec",
+    "aac_mf_enc",
+    "h264_mf_dec",
+    "h264_mf_enc",
 ] }
 
 [[example]]

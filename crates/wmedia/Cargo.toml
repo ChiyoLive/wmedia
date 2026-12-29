@@ -55,6 +55,18 @@ h264_nvenc = ["hw", "wmedia_hw/h264_nvenc"]
 h265_dxva = ["hw", "wmedia_hw/h265_dxva"]
 vp9_dxva = ["hw", "wmedia_hw/vp9_dxva"]
 
+# Codecs of the operating system.
+aac_mf_dec = [
+    "hw",
+    "wmedia_hw/aac_mf_dec",
+    # Seeks for HE-AAC, which this decoder always supports.
+    "wmedia_format?/aac_dec",
+    "wmedia_format?/he_aac_dec",
+]
+aac_mf_enc = ["hw", "wmedia_hw/aac_mf_enc"]
+h264_mf_dec = ["hw", "wmedia_hw/h264_mf_dec"]
+h264_mf_enc = ["hw", "wmedia_hw/h264_mf_enc"]
+
 # Containers.
 flac_demux = ["format", "wmedia_format/flac_demux"]
 flv_demux = ["format", "wmedia_format/flv_demux"]

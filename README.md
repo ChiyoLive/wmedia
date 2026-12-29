@@ -6,7 +6,7 @@ wmedia is a Rust-native audio and video processing ecosystem, released under the
 
 Parts of it are already in use, and proven, in our cross-platform cloud live production software [ChiyoCast](https://chiyocast.com). The repository as a whole, however, is still at an early stage, and its APIs may change incompatibly at any time.
 
-The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool. The [VP8 and VP9 decoder](crates/wmedia_vpx_dec/README.md) matches libvpx on its test streams and also decodes WebM video with transparency. On Windows a GPU [decodes H.264, HEVC, VP9 and AV1](crates/wmedia_hw/README.md#decoding), including 10-bit video, through Direct3D 12 or 11.
+The [H.264 decoder](crates/wmedia_h264_dec/README.md) covers progressive Baseline, Main and High streams, matches the ITU conformance streams in that range and can decode several pictures at once on an application thread pool. The [VP8 and VP9 decoder](crates/wmedia_vpx_dec/README.md) matches libvpx on its test streams and also decodes WebM video with transparency. On Windows a GPU [decodes H.264, HEVC, VP9 and AV1](crates/wmedia_hw/README.md#decoding), including 10-bit video, through Direct3D 12 or 11. The [H.264 and AAC codecs of Windows](crates/wmedia_hw/README.md#media-foundation) can take the place of ours in both directions.
 
 [Container input](crates/wmedia_format/README.md#read-a-container) reads MP4, fMP4, QuickTime MOV, MKV, WebM with alpha, MPEG-TS and FLV. [`MediaReader`](crates/wmedia_format/README.md#open-a-file) opens any of these files, tells its duration and tracks, and seeks. Supply byte ranges or successive chunks and receive packets with their timestamps and stream descriptions. Each container has its own feature, for example `mp4_demux`.
 
@@ -88,7 +88,7 @@ Around the encoder, the first release also provides what a complete application 
 | Muxing / demuxing | Write MP4, fMP4 and FLV. Read MP4/M4A, fMP4, MOV, MKV, WebM, MPEG-TS, FLV, WAVE, FLAC, MP3 and single-stream Ogg. The application handles IO. |
 | Pixel processing | [CPU conversion and resizing](crates/wmedia_scale/README.md) between YUV420P, NV12, BGRA and RGBA with caller buffers or pooled frames. YUY2 and YUVA420P input to packed RGB |
 | Audio | Resampling; Opus encoding and decoding; pure Rust AAC-LC encoding and decoding; optional [HE-AAC decoding](crates/wmedia_audio/README.md#decode-aac) with `he_aac_dec` |
-| Hardware acceleration | NVENC encoding, D3D12 and D3D11 decoding of H.264, HEVC, VP9 and AV1 (Windows), VideoToolbox (macOS), WebCodecs (browsers) |
+| Hardware acceleration | NVENC encoding, D3D12 and D3D11 decoding of H.264, HEVC, VP9 and AV1, H.264 and AAC through Media Foundation (Windows), VideoToolbox (macOS), WebCodecs (browsers) |
 
 ### Supported platforms
 

@@ -59,7 +59,7 @@ We measured the version after the AAC-LC optimizations and before the VP8 and VP
 | [video/enc/protocols](video/enc/protocols/) | How to measure and what counts as a pass | English |
 | [video/enc/common](video/enc/common/) | Encoding ideas that apply to every platform | English |
 | [video/enc/mac](video/enc/mac/) | NEON kernels, threads and results on Apple Silicon | English |
-| [video/enc/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO, NVENC and results on Windows. [Original records](video/enc/results.csv) of the encoders | Chinese |
+| [video/enc/windows](video/enc/windows/) | AVX2 kernels, CPU scheduling, PGO, NVENC, Media Foundation and results on Windows. [Original records](video/enc/results.csv) of the encoders | Chinese |
 | [video/enc/gte](video/enc/gte/) | The Geometric Tensor Encoder research line | English |
 
 ### Audio
@@ -109,6 +109,7 @@ We measured the version after the AAC-LC optimizations and before the VP8 and VP
 - [PGO](video/enc/windows/pgo.md): profile-guided builds
 - [H.264 software encoder](video/enc/windows/h264.md): speed and quality next to x264 from commit to commit
 - [NVENC](video/enc/windows/nvenc.md): speed and delay next to FFmpeg, and why Direct3D 12 is slower
+- [Media Foundation](video/enc/windows/media_foundation.md): the encoders of Windows next to FFmpeg, and how they treat bitrates
 
 ### Video: research and protocols
 

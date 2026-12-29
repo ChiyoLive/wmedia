@@ -19,6 +19,8 @@ pub fn run(command: Command) -> Result<()> {
         Backend::D3d12 => super::run(gpu::hardware(Interface::D3d12)?, command),
         #[cfg(all(windows, target_pointer_width = "64"))]
         Backend::D3d11 => super::run(gpu::hardware(Interface::D3d11)?, command),
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        Backend::Mf => super::run(mf::Windows, command),
     }
 }
 
@@ -74,6 +76,55 @@ impl Codec for Software {
 
     fn write(&mut self, frame: &Frame<Yuv420p>, output: &mut impl Write) -> Result<()> {
         Ok(super::write(frame, output)?)
+    }
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+mod mf {
+    use super::{
+        Codec, CodecParameters, Feature, Frame, Path, Result, Units, Write, Yuv420p, annex_b, io,
+    };
+    use wmedia_hw::mf::{CodecKind, Error, H264Decoder, H264DecoderConfig, probe};
+
+    /// The decoder of Windows with its low delay.
+    pub(super) struct Windows;
+
+    impl Codec for Windows {
+        type Error = Error;
+        type Decoder = H264Decoder;
+        type Packets = Units;
+
+        fn parameters() -> CodecParameters {
+            annex_b()
+        }
+
+        fn open(&self, threads: usize) -> Result<H264Decoder> {
+            if threads > 0 {
+                return Err("Windows chooses the threads itself".into());
+            }
+            let codecs = probe()?;
+            let codec = codecs
+                .iter()
+                .find(|c| c.kind == CodecKind::H264Decoder)
+                .ok_or("Windows has no H.264 decoder")?;
+            Ok(H264Decoder::new(codec, H264DecoderConfig::default())?)
+        }
+
+        fn packets(path: &Path) -> io::Result<Units> {
+            Units::open(path)
+        }
+
+        fn unsupported(error: &Error) -> Option<Feature> {
+            match error {
+                Error::Stream(feature) => Some(feature.to_string()),
+                Error::Unsupported { setting } => Some((*setting).into()),
+                _ => None,
+            }
+        }
+
+        fn write(&mut self, frame: &Frame<Yuv420p>, output: &mut impl Write) -> Result<()> {
+            Ok(super::super::write(frame, output)?)
+        }
     }
 }
 
