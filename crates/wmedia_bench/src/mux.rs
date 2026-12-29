@@ -14,7 +14,10 @@ use wmedia_core::{
     Audio, Bytes, Codec, CodecParameters, Packet, PacketFlags, PacketTiming, StreamDesc, TimeBase,
     Video,
 };
-use wmedia_format::{AudioTrack, AudioWrite, Container, Journal, Patch, Recording, Recovery};
+use wmedia_format::{
+    AudioTrack, AudioWrite, Container, Finished, Journal, MpegTsMuxer, Patch, Recording, Recovery,
+    TrackId,
+};
 use wmedia_h264::{ANNEX_B, H264, ParameterStore, Pictures, SliceHeader, bits::BitReader, nal};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -24,6 +27,8 @@ enum Kind {
     /// MP4 with one index at the end
     Mp4,
     Flv,
+    /// MPEG-TS as for live streaming
+    Ts,
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -73,6 +78,32 @@ pub struct Run {
     log: Option<PathBuf>,
 }
 
+/// What makes the bytes.
+enum Writer {
+    File(Box<Recording>, Vec<TrackId>),
+    Live(MpegTsMuxer),
+}
+
+impl Writer {
+    fn video(&mut self, packet: &Packet<Video>) -> Result<Bytes> {
+        Ok(match self {
+            Self::File(recording, _) => recording.video(packet)?,
+            Self::Live(ts) => ts.video(packet)?,
+        })
+    }
+
+    /// Nothing if the packet ends before the first picture of a recording.
+    fn audio(&mut self, track: usize, packet: &Packet<Audio>) -> Result<Option<Bytes>> {
+        Ok(match self {
+            Self::File(recording, tracks) => match recording.audio(tracks[track], packet)? {
+                AudioWrite::Written(data) => Some(data),
+                _ => None,
+            },
+            Self::Live(ts) => Some(ts.audio(packet)?),
+        })
+    }
+}
+
 /// One access unit.
 struct Unit {
     data: Bytes,
@@ -103,30 +134,41 @@ pub fn run(run: &Run) -> Result<()> {
     let mut log = run.log.as_ref().map(File::create).transpose()?;
     let mut log = log.as_mut().map(BufWriter::new);
     let kind = match run.container {
-        Kind::Fmp4 => Container::FragmentedMp4,
-        Kind::Mp4 => Container::Mp4,
-        Kind::Flv => Container::Flv,
+        Kind::Fmp4 => Some(Container::FragmentedMp4),
+        Kind::Mp4 => Some(Container::Mp4),
+        Kind::Flv => Some(Container::Flv),
+        Kind::Ts => None,
     };
+    if kind.is_none() && (run.journal.is_some() || run.tracks.get() > 1) {
+        return Err("MPEG-TS has one sound track and no journal".into());
+    }
     let (mut logged, mut payload) = (0, payload * run.repeat.get() as usize);
 
     let start = Instant::now();
-    let mut recording = Recording::new(kind);
-    if run.journal.is_some() {
-        recording = recording.with_journal(Journal {
-            session: [1; 16],
-            keep_index: run.index == Index::Keep,
-        })?;
-    }
-    // Units that the muxer keeps to prepare the decoder.
-    let exact = kind.capabilities().exact_range;
-    let mut tracks = Vec::new();
-    if let Some((stream, _)) = &sound {
-        for n in 1..=run.tracks.get() {
-            let mut track = AudioTrack::new(stream.clone());
-            track.name = format!("Track {n}");
-            tracks.push((recording.add_audio(track)?, None));
+    let mut writer = if let Some(kind) = kind {
+        let mut recording = Recording::new(kind);
+        if run.journal.is_some() {
+            recording = recording.with_journal(Journal {
+                session: [1; 16],
+                keep_index: run.index == Index::Keep,
+            })?;
         }
-    }
+        let mut tracks = Vec::new();
+        if let Some((stream, _)) = &sound {
+            for n in 1..=run.tracks.get() {
+                let mut track = AudioTrack::new(stream.clone());
+                track.name = format!("Track {n}");
+                tracks.push(recording.add_audio(track)?);
+            }
+        }
+        Writer::File(Box::new(recording), tracks)
+    } else {
+        let sound = sound.as_ref().map(|(stream, _)| stream);
+        Writer::Live(MpegTsMuxer::new(Some(&stream), sound)?)
+    };
+    // Units that the muxer keeps to prepare the decoder.
+    let exact = kind.is_some_and(|kind| kind.capabilities().exact_range);
+    let mut waiting = vec![None; run.tracks.get() as usize];
     let mut heard = 0;
     for n in 0..run.repeat.get() as usize {
         for (i, unit) in units.iter().enumerate() {
@@ -144,7 +186,7 @@ pub fn run(run: &Run) -> Result<()> {
                     random_access: unit.key,
                 },
             };
-            media.write(recording.video(&packet)?)?;
+            media.write(writer.video(&packet)?)?;
             if let Some(log) = &mut log {
                 writeln!(log, "video,{pts},{dts},{}", u8::from(unit.key))?;
             }
@@ -164,8 +206,8 @@ pub fn run(run: &Run) -> Result<()> {
                     },
                     flags: PacketFlags::default(),
                 };
-                for (n, (id, held)) in tracks.iter_mut().enumerate() {
-                    let AudioWrite::Written(chunk) = recording.audio(*id, &packet)? else {
+                for (n, held) in waiting.iter_mut().enumerate() {
+                    let Some(chunk) = writer.audio(n, &packet)? else {
                         // It ends before the first picture.
                         *held = exact.then_some((pts, data.len()));
                         continue;
@@ -180,7 +222,7 @@ pub fn run(run: &Run) -> Result<()> {
                 }
             }
             let last = first + i + 1 == units.len() * run.repeat.get() as usize;
-            if let Some(journal) = &mut journal
+            if let (Some(journal), Writer::File(recording, _)) = (&mut journal, &mut writer)
                 && (last || (first + i + 1).is_multiple_of(run.fps.get() as usize))
             {
                 let point = recording.checkpoint()?;
@@ -195,13 +237,19 @@ pub fn run(run: &Run) -> Result<()> {
         return Ok(());
     }
     let (index, patch) = if let (Some(path), Index::Release) = (&run.journal, run.index) {
-        drop(recording);
+        drop(writer);
         let end = media.recover(&fs::read(path)?)?;
         media.keep = false;
         end
     } else {
-        let end = recording.finish()?;
-        (end.data, end.patch)
+        match writer {
+            Writer::File(recording, _) => {
+                let Finished { data, patch, .. } = recording.finish()?;
+                (data, patch)
+            }
+            // Each call returned whole packets.
+            Writer::Live(_) => (Bytes::new(), None),
+        }
     };
     media.write(index)?;
     let elapsed = start.elapsed();

@@ -69,6 +69,7 @@ All of them are in the module `format`. See [wmedia_format](../wmedia_format/REA
 | `ogg_demux` | Reader for Ogg with one Opus or Vorbis stream |
 | `mp4_mux` | Writer for MP4 and fMP4, and recovery of interrupted recordings |
 | `flv_mux` | Writer for FLV |
+| `mpeg_ts_mux` | Writer for MPEG-TS |
 
 ### Shared parts
 

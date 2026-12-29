@@ -1,8 +1,8 @@
 # wmedia_format
 
-Read MP4, fragmented MP4, QuickTime MOV, Matroska, WebM, MPEG-TS, FLV, RIFF/WAVE, native FLAC, MP3 and single-stream Ogg. Record fragmented MP4, flat MP4 and FLV. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal.
+Read MP4, fragmented MP4, QuickTime MOV, Matroska, WebM, MPEG-TS, FLV, RIFF/WAVE, native FLAC, MP3 and single-stream Ogg. Record fragmented MP4, flat MP4 and FLV. [Write MPEG-TS](#write-mpeg-ts-for-live-transport) for live transport. The caller owns IO, scheduling and backpressure. An interrupted flat MP4 can be [recovered](#recover-a-flat-mp4) from a journal.
 
-Each container has a feature and none is on by default: `mp4_demux`, `mkv_demux`, `flv_demux`, `mpeg_ts_demux`, `wave_demux`, `flac_demux`, `mp3_demux`, `ogg_demux`, `mp4_mux` and `flv_mux`. `mp4_demux` includes fMP4 and MOV, `mkv_demux` WebM. A file whose container is not enabled returns `Unsupported` with the name of the feature. `Container` lists only the enabled writers.
+Each container has a feature and none is on by default: `mp4_demux`, `mkv_demux`, `flv_demux`, `mpeg_ts_demux`, `wave_demux`, `flac_demux`, `mp3_demux`, `ogg_demux`, `mp4_mux`, `flv_mux` and `mpeg_ts_mux`. `mp4_demux` includes fMP4 and MOV, `mkv_demux` WebM. A file whose container is not enabled returns `Unsupported` with the name of the feature. `Container` lists only the enabled writers.
 
 ## Open a file
 
@@ -370,6 +370,43 @@ The journal is a private binary format, and only this crate reads it. All of it 
 
 The events are tracks, the start with the sample entry, each packet with its size and the ends of tracks. A unit of sound takes 3 bytes, or 4 from track 128 on, and a picture about 7. Offsets follow from the sizes. An unknown version returns `RecoverError::Version`.
 
+## Write MPEG-TS for live transport
+
+`MpegTsMuxer` writes one program with at most one H.264 and one AAC-LC track, for SRT and similar transports. It needs the feature `mpeg_ts_mux`. It is not a `Recording`: it neither waits for a picture nor moves any time.
+
+```rust
+use wmedia_core::{Audio, Bytes, Packet, Video};
+use wmedia_format::{MpegTsMuxer, MuxError};
+
+fn send(
+    pictures: &[Packet<Video>],
+    sound: &[Packet<Audio>],
+    mut transport: impl FnMut(Bytes),
+) -> Result<(), MuxError> {
+    // An encoder has this description in `stream()` before its first packet.
+    let (video, audio) = (&pictures[0].stream, &sound[0].stream);
+    let mut ts = MpegTsMuxer::new(Some(video), Some(audio))?;
+    // A live application calls these as its encoders deliver.
+    for packet in sound {
+        transport(ts.audio(packet)?);
+    }
+    for packet in pictures {
+        transport(ts.video(packet)?);
+    }
+    Ok(())
+}
+```
+
+- **Output.** Each call returns whole packets of 188 bytes and holds nothing back, so there is no end to write. SRT in live mode takes up to 1316 bytes at a time by default, which is seven packets.
+- **Input.** Pictures are H.264 in Annex B with SPS and PPS in the stream description. Sound is raw AAC-LC of 1024 samples in a standard channel layout and sample rate, with equal PTS and DTS. The muxer adds an ADTS header to each unit of sound, and an access unit delimiter to pictures without one.
+- **Times.** They are only converted to 90 kHz, never moved. Packets of several muxers that share a clock can be compared in the output. A negative time is an error. The first unit of an AAC encoder is 1024 samples before its first input, so do not begin the shared clock at zero. About one second is a good start, because it also leaves room for the program clock. In the output the time starts again at zero after 26.5 hours, which receivers expect.
+- **Order.** Decode times must increase within a track, and B pictures are possible. The program clock is 400 ms behind the decode times. If one track is delivered later than that after the other, receivers may drop it.
+- **Joining.** The tables come before each keyframe and at least each half second, also for sound alone. A keyframe gets the parameter sets if it has none. If no picture comes, the clock goes on with the sound.
+- **Start.** Pictures before the first keyframe return no bytes, and sound does not wait for it. After a lost connection make a new muxer and request a keyframe, so that the receiver gets everything at once.
+- **Changes.** A keyframe can begin another picture size or other parameter sets. Another configuration of the sound returns `ConfigurationChanged` and needs a new muxer.
+
+HEVC, Opus, HE-AAC, several programs and a constant bitrate are not supported.
+
 ## Limits
 
 The final index of flat MP4 is one box of at most 4 GiB. It takes 32 bytes for each picture and 12 for each unit of sound. At 60 pictures per second that is 480 hours with one track of 48 kHz and 58 hours with 33 tracks. Media offsets are 64-bit, for sound up to 256 TiB. A packet beyond a limit returns `Limit`, and the recording can still be finished.
@@ -380,7 +417,7 @@ The index needs 24 bytes of memory for each picture and 8 for each unit of sound
 
 For an external video codec, supply a local `Mp4CodecMapping` to `Recording::mapped_video`. The adapter supplies a complete sample entry and the application supplies ready-to-write MP4 samples with explicit durations. The writer checks entry framing and limits the entry to 16 MiB. The mapping owns codec-specific validation. See the [downstream test](tests/interop.rs).
 
-Run `cargo test --release --locked --all-features -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [demuxer tests](tests/demux_interop.rs) generate short synthetic streams and compare packets, timestamps and flags with ffprobe. The [reader tests](tests/media/main.rs) seek to many places of each kind of file and compare what follows with reading from the start. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/mp4/multitrack.rs) read the index independently and compare decoded sound with its source. The [recovery tests](tests/mp4/recovery.rs) cut and damage both files at every kind of place and kill a process that records.
+Run `cargo test --release --locked --all-features -p wmedia_format -- --include-ignored` with external ffprobe and FFmpeg installed to check playback and packet times. The [MPEG-TS tests](tests/mux_ts.rs) check every packet with a parser of their own and then with our reader and FFmpeg. The [demuxer tests](tests/demux_interop.rs) generate short synthetic streams and compare packets, timestamps and flags with ffprobe. The [reader tests](tests/media/main.rs) seek to many places of each kind of file and compare what follows with reading from the start. The [recording tests](tests/recording.rs) cover all containers, the [multi-track tests](tests/mp4/multitrack.rs) read the index independently and compare decoded sound with its source. The [recovery tests](tests/mp4/recovery.rs) cut and damage both files at every kind of place and kill a process that records.
 
 The AAC end tests check the edit list, track and media durations, each unit's duration and the indexed bytes against the input. These checks are exact. For playback the tests accept an exact cut or one of the [observed last-unit boundaries](#playback-at-the-end-of-an-aac-track). They check the decoded sample count before comparing the audible part with the source. To see each difference in samples, run
 

@@ -85,7 +85,7 @@ Around the encoder, the first release also provides what a complete application 
 | Capability | Scope |
 |---|---|
 | Video decoding | Pure Rust software decoders for H.264, which shares its SIMD kernels with the encoder, and for VP8 and VP9 with transparency |
-| Muxing / demuxing | Write MP4, fMP4 and FLV. Read MP4/M4A, fMP4, MOV, MKV, WebM, MPEG-TS, FLV, WAVE, FLAC, MP3 and single-stream Ogg. The application handles IO. |
+| Muxing / demuxing | Write MP4, fMP4, FLV and MPEG-TS. Read MP4/M4A, fMP4, MOV, MKV, WebM, MPEG-TS, FLV, WAVE, FLAC, MP3 and single-stream Ogg. The application handles IO. |
 | Pixel processing | [CPU conversion and resizing](crates/wmedia_scale/README.md) between YUV420P, NV12, BGRA and RGBA with caller buffers or pooled frames. YUY2 and YUVA420P input to packed RGB |
 | Audio | Resampling; Opus encoding and decoding; pure Rust AAC-LC encoding and decoding; optional [HE-AAC decoding](crates/wmedia_audio/README.md#decode-aac) with `he_aac_dec` |
 | Hardware acceleration | NVENC encoding, D3D12 and D3D11 decoding of H.264, HEVC, VP9 and AV1, H.264 and AAC through Media Foundation (Windows), VideoToolbox (macOS), WebCodecs (browsers) |

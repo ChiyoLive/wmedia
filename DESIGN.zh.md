@@ -26,7 +26,7 @@ wmedia 是独立项目。第一版以 [README](README.zh.md) 为范围依据。�
 
 - H.264 解码（WebRTC/SRT 订阅、导入视频）
 - 导入 VP8、VP9 编码的 WebM（含透明通道），通过硬件解码导入 HEVC 和 AV1
-- MP4、fMP4、FLV 封装和 MP4、fMP4、MOV、MKV、WebM、MPEG-TS、FLV 解封装
+- MP4、fMP4、FLV、MPEG-TS 封装和 MP4、fMP4、MOV、MKV、WebM、MPEG-TS、FLV 解封装
 - 像素格式转换与缩放（yuv420p / nv12 / bgra / rgba）
 - 音频重采样、Opus 编解码、纯 Rust 的 AAC-LC 编码器与 AAC 解码器（§8.2）
 - 平台硬件编解码后端（NVENC、D3D12、D3D11、Media Foundation、VideoToolbox、WebCodecs）
@@ -561,7 +561,7 @@ enc.request_idr();
 | FLV | ✅ | ✅ | 文件导入和 RTMP 推流 |
 | H.264 Annex B 裸流 | ✅ | ✅ | 调试、测试 |
 | MKV / WebM | — | ✅ | 导入视频，含 WebM 的透明通道 |
-| MPEG-TS | — | ✅ | SRT 输入 |
+| MPEG-TS | ✅ | ✅ | SRT 输入和输出 |
 
 ### 7.3 录制默认使用 fMP4
 
@@ -569,7 +569,9 @@ enc.request_idr();
 
 ### 7.4 多音轨 MP4
 
-所有容器共用 `Recording`，做不到的操作返回错误，应用用 `Container::capabilities` 查询。普通 MP4 可以在录制中增加和结束音轨，画面和其他音轨不受影响。
+所有文件共用 `Recording`，做不到的操作返回错误，应用用 `Container::capabilities` 查询。普通 MP4 可以在录制中增加和结束音轨，画面和其他音轨不受影响。
+
+MPEG-TS 使用单独的 `MpegTsMuxer`，因为直播传输的需求与文件相反。`Recording` 要等关键帧，把时间移到零点，结束时还要写入数据。`MpegTsMuxer` 可以只有声音，保留源时间，让多路流的时间可以互相比较，每个包都立即返回。
 
 - 音轨的有效区间是 `[start, end)`，用该轨采样率下的源时间线绝对采样位置表示。封装器只换算录制原点，不自行扣除预卷。
 - 起点前的一个 AAC 包留给解码器，用编辑列表隐藏。缺少它时位置不变，报告预卷长度。终点落在包内时按采样截断。

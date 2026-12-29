@@ -24,6 +24,7 @@ wmedia_format = { workspace = true, features = [
     "mp4_demux",
     "mp4_mux",
     "mpeg_ts_demux",
+    "mpeg_ts_mux",
 ] }
 wmedia_h264 = { workspace = true, features = ["decode"] }
 wmedia_h264_dec.workspace = true
