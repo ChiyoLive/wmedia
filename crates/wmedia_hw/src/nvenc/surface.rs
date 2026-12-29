@@ -1,7 +1,10 @@
 //! Driver resources: output buffers and registered textures.
 use super::{Error, api::Handle, api::call, config::raw_format, sys};
-use crate::d3d::{self, Device, Event, Texture, TextureId, failed};
-use std::ffi::c_void;
+use crate::d3d::{self, Device, Event, Interface, Texture, TextureId, failed};
+use std::{
+    ffi::c_void,
+    sync::{Mutex, PoisonError},
+};
 use windows::{
     Win32::Graphics::Direct3D12::{
         D3D12_FENCE_FLAG_NONE, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -42,8 +45,13 @@ impl Textures {
             Some(index) => index,
             None => {
                 self.trim(handle, keep);
+                let interface = match texture {
+                    Texture::D3d11 { .. } => Interface::D3d11,
+                    Texture::D3d12 { .. } => Interface::D3d12,
+                };
                 let resource = register(
                     handle,
+                    interface,
                     key.object(),
                     key.subresource(),
                     size,
@@ -111,8 +119,14 @@ impl Textures {
     }
 }
 
+/// Registrations of two sessions on one Direct3D 12 device must not overlap.
+/// The driver then crashes or loses the device, as seen with 610.88. The lock
+/// covers the process, since all users of an adapter share one such device.
+static REGISTERING: Mutex<()> = Mutex::new(());
+
 fn register(
     handle: &Handle,
+    interface: Interface,
     object: *mut c_void,
     subresource: u32,
     size: (u32, u32),
@@ -130,6 +144,8 @@ fn register(
         bufferUsage: usage,
         ..Default::default()
     };
+    let _guard = (interface == Interface::D3d12)
+        .then(|| REGISTERING.lock().unwrap_or_else(PoisonError::into_inner));
     call!(handle, nvEncRegisterResource, &mut raw)?;
     Ok(raw.registeredResource)
 }
@@ -201,6 +217,7 @@ impl OutputSlot {
                 )?;
                 let resource = register(
                     handle,
+                    Interface::D3d12,
                     buffer.as_raw(),
                     0,
                     (bytes as u32, 1),

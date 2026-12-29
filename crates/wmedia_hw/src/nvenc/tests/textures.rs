@@ -355,6 +355,58 @@ fn direct3d12_textures_wait_for_their_fence() {
     }
 }
 
+/// The driver does not survive overlapping registrations on one device.
+#[test]
+#[ignore = "requires an NVIDIA GPU and ffmpeg"]
+fn two_direct3d12_sessions_share_a_device() {
+    const PICTURES: u64 = 48;
+    let together = std::sync::Barrier::new(2);
+    let session = |api, tuning| {
+        let mut gpu = Direct3d12::new();
+        let device = Device::D3d12(gpu.device.clone());
+        let nvenc = Nvenc::open_with(device.clone(), api).unwrap();
+        let mut config = nvenc.preset(Preset::P4, tuning, PixelFormat::Nv12).unwrap();
+        config.rate.lookahead = (tuning == Tuning::HighQuality).then_some(8);
+        let mut encoder = nvenc
+            .encoder(config, size(SIZE.0, SIZE.1), rate(60), rate(60))
+            .unwrap();
+        // More than the encoder holds, so that each is free when its turn comes again.
+        let textures: Vec<_> = (0..24)
+            .map(|n| gpu.texture(DXGI_FORMAT_NV12, &pixels(n)))
+            .collect();
+        together.wait();
+        let (mut packets, mut reports) = (Vec::new(), Vec::new());
+        for n in 0..PICTURES {
+            let texture = &textures[n as usize % textures.len()];
+            assert!(!encoder.uses(texture));
+            encoder.send(Picture::new(texture.clone(), at(n))).unwrap();
+            drain(&mut encoder, &mut packets, &mut reports);
+        }
+        encoder.finish().unwrap();
+        drain(&mut encoder, &mut packets, &mut reports);
+        assert!(!device.lost());
+        check_timing(&packets, tuning == Tuning::LowLatency);
+        (gpu.device, stream(&packets))
+    };
+    // Without the lock a round can pass by luck.
+    for api in ApiVersion::ALL {
+        let results = std::thread::scope(|scope| {
+            [Tuning::HighQuality, Tuning::LowLatency]
+                .map(|tuning| scope.spawn(move || session(api, tuning)))
+                .map(|lane| lane.join().unwrap())
+        });
+        assert!(results[0].0 == results[1].0, "not the same device");
+        for (_, stream) in results {
+            let pictures = decode(stream, "nv12");
+            let one = pictures.len() / PICTURES as usize;
+            for (first, half) in [(0, &pictures[..24 * one]), (24, &pictures[24 * one..])] {
+                let error = luma_error(half, 24);
+                assert!(error < 30.0, "{api} from picture {first}: {error}");
+            }
+        }
+    }
+}
+
 /// A device of the interface and a function that makes textures on it.
 fn with_device(interface: Interface, work: impl FnOnce(Device, &mut Make)) {
     match interface {
