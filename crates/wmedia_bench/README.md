@@ -34,7 +34,7 @@ Use the `bench` function above for the examples below. The runner verifies the s
 | `video dec h265`, `video dec av1` | Streams of the format from `av.dec.csv`, only with `--backend d3d12` or `d3d11` | `check`, `speed`, `report` |
 | `audio enc aac`, `audio enc opus` | Audio from `av.enc.csv`, `--input synthetic`, or an unsaved local file | `check`, `speed`, `quality`, `report` |
 | `audio dec aac`, `audio dec opus` | Streams of the format from `av.dec.csv` | `check`, `speed`, `report` |
-| `mux mp4`, `mux fmp4`, `mux flv` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
+| `mux mp4`, `mux fmp4`, `mux flv`, `mux ts` | H.264 streams from `av.dec.csv` | `check`, `speed`, `report` |
 | `demux mp4`, `demux fmp4`, `demux flv`, `demux mkv`, `demux ts` | H.264 streams from `av.dec.csv`, from which it makes the file | `check`, `speed`, `report` |
 
 - For raw clips select `--split dev` or `--split regression`. Repeat the option to combine both. `--manifest PATH` requires a matching `.lock.csv`. Holdout media stay closed, including when a clip is named directly.
@@ -135,7 +135,7 @@ Code, scripts, presets and notes share one order: audio or video, then `enc` or 
 | `src/demux.rs` | `wmedia_bench demux`, which opens a file, seeks in it and reads it |
 | `tools/common` | Corpus, streams, process measurement and the records of results |
 | `tools/video/enc`, `tools/video/dec`, `tools/audio/enc`, `tools/audio/dec` | Comparisons with other codecs |
-| `tools/mux` | Check and timing of the MP4 and FLV writers and of the readers of all containers |
+| `tools/mux` | Check and timing of the MP4, FLV and MPEG-TS writers and of the readers of all containers |
 | `datasets` | [Clips and encoded streams](datasets/README.md) |
 | `research` | [Results and what we learned](research/README.md) |
 
@@ -151,7 +151,7 @@ The [project rules](../../DESIGN.md#2-license-and-intellectual-property-constrai
 | [VP8 and VP9 software decoding](#follow-the-decoders) | Both direct libvpx calls and FFmpeg's built-in `vp8` or `vp9` decoder. |
 | Other [video decoding](tools/video/dec/decode.py) | The FFmpeg command with the selected software or hardware backend. |
 | [H.264 encoding](tools/video/enc/encode.py) | FFmpeg with libx264 or NVENC for ongoing measurements. [Product comparisons](tools/video/enc/tracks.py) and the [encoder study](tools/video/enc/study.py) also use standalone controls. |
-| [MP4, fMP4 and FLV](tools/mux/mux.py) | FFmpeg remuxing encoded packets with stream copy. |
+| [MP4, fMP4, FLV and MPEG-TS](tools/mux/mux.py) | FFmpeg remuxing encoded packets with stream copy. |
 
 Input preparation, probing, independent decoding and quality scoring can also require FFmpeg or ffprobe outside the timed region.
 
@@ -470,11 +470,12 @@ bench mux mp4 speed --input jellyfish-10m --tracks 33 --save
 bench mux mp4 speed --input jellyfish-10m --journal release --save
 bench mux fmp4 speed --input jellyfish-10m --seconds 60 --save
 bench mux flv speed --input jellyfish-10m --save
+bench mux ts speed --input jellyfish-10m --save
 bench mux fmp4 report
 ```
 
-- **Correctness.** FFmpeg reads each file back. All packets must be there with the same content, times and keyframes. FLV stores whole milliseconds, so there a time may be off by one.
-- **Speed.** The default is one hour at 60 pictures per second. Each trial uses whole repetitions of the stream. The record includes the actual frame count. `fps` is how many pictures with the sound of all tracks we write per second, and `finish` how many milliseconds the end of the file takes. `--tracks` sets the number of sound tracks, 1 by default. All get the same sound. The output goes nowhere, so the disk does not matter.
+- **Correctness.** FFmpeg reads each file back. All packets must be there with the same content, times and keyframes. FLV stores whole milliseconds, so there a time may be off by one. MPEG-TS has a clock of 90 kHz, and our writer adds access unit delimiters, which the comparison leaves out.
+- **Speed.** The default is one hour at 60 pictures per second. Each trial uses whole repetitions of the stream. The record includes the actual frame count. `fps` is how many pictures with the sound of all tracks we write per second, and `finish` how many milliseconds the end of the file takes. `--tracks` sets the number of sound tracks, 1 by default and the only choice for FLV and MPEG-TS. All get the same sound. The output goes nowhere, so the disk does not matter.
 - **Memory.** `memory` is the peak of the process over that hour and the end of the file. `memory_recording` is the peak of a second run that stops before the end. Plain MP4 keeps its index in memory until the end, so it grows with the length.
 - **Journal.** `--journal keep` also writes a journal with a checkpoint for each second of video, and `--journal release` keeps the index only there. Then `finish` is the time of a recovery, with reading the journal. `journal` is its size in bytes per picture. The clock contains writing it to a file, but not waiting for the disk.
 - **Size.** `overhead` is what the container adds to the packets, in bytes per picture. The parameter sets count as part of the container.

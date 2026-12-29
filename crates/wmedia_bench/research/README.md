@@ -54,7 +54,7 @@ We measured the version after the AAC-LC optimizations and before the VP8 and VP
 | [audio/enc](audio/enc/) | Audio encoders, one note per format, and [the original measurements](audio/enc/results.csv) | English |
 | [audio/dec](audio/dec/) | Audio decoders, one note per format | English |
 | [demux](demux/) | Readers of all containers | English |
-| [mux](mux/) | MP4 and FLV writers, and [the original measurements](mux/results.csv) | English |
+| [mux](mux/) | MP4, FLV and MPEG-TS writers, and [the original measurements](mux/results.csv) | English |
 | [video/dec](video/dec/) | Video decoders, one note per format, and [the original measurements](video/dec/results.csv) | English |
 | [video/enc/protocols](video/enc/protocols/) | How to measure and what counts as a pass | English |
 | [video/enc/common](video/enc/common/) | Encoding ideas that apply to every platform | English |
@@ -71,7 +71,7 @@ We measured the version after the AAC-LC optimizations and before the VP8 and VP
 
 ### Muxers
 
-- [MP4 and FLV](mux/mux.md): time, memory and size of a long recording
+- [MP4, FLV and MPEG-TS](mux/mux.md): time, memory and size of a long recording
 
 ### Readers
 

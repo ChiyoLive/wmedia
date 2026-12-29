@@ -76,6 +76,7 @@ mp3_demux = ["format", "wmedia_format/mp3_demux"]
 mp4_demux = ["format", "wmedia_format/mp4_demux"]
 mp4_mux = ["format", "wmedia_format/mp4_mux"]
 mpeg_ts_demux = ["format", "wmedia_format/mpeg_ts_demux"]
+mpeg_ts_mux = ["format", "wmedia_format/mpeg_ts_mux"]
 ogg_demux = ["format", "wmedia_format/ogg_demux"]
 wave_demux = ["format", "wmedia_format/wave_demux"]
 

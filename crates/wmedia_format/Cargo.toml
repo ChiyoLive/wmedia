@@ -23,6 +23,7 @@ mp3_demux = ["demux"]
 ogg_demux = ["demux", "dep:wmedia_vorbis"]
 mp4_mux = ["mux"]
 flv_mux = ["mux"]
+mpeg_ts_mux = ["mux"]
 # What the containers share. The features above enable it.
 demux = [
     "dep:wmedia_aac",
@@ -53,6 +54,10 @@ required-features = ["mp4_demux", "mp4_mux"]
 [[test]]
 name = "demux_ts"
 required-features = ["mpeg_ts_demux"]
+
+[[test]]
+name = "mux_ts"
+required-features = ["mpeg_ts_demux", "mpeg_ts_mux"]
 
 [[test]]
 name = "interop"

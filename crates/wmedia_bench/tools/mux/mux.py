@@ -1,4 +1,4 @@
-"""Check the MP4 and FLV writers, time them next to FFmpeg and follow the results. See the bench README."""
+"""Check the MP4, FLV and MPEG-TS writers, time them next to FFmpeg and follow the results. See the bench README."""
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -29,9 +29,9 @@ FPS = 60
 RATE = 48_000
 # What FFmpeg calls the same layout. Our fragmented MP4 also has a fragment for each packet.
 CONTAINERS = {"fmp4": ["-f", "mp4", "-movflags", "+frag_every_frame+empty_moov+default_base_moof"],
-              "mp4": ["-f", "mp4"], "flv": ["-f", "flv"]}
-# How far a time may be off. FLV has milliseconds and FFprobe prints microseconds.
-TOLERANCE = {"fmp4": 2e-6, "mp4": 2e-6, "flv": 0.00101}
+              "mp4": ["-f", "mp4"], "flv": ["-f", "flv"], "ts": ["-f", "mpegts"]}
+# How far a time may be off. FLV has milliseconds, MPEG-TS 90 kHz, and FFprobe prints microseconds.
+TOLERANCE = {"fmp4": 2e-6, "mp4": 2e-6, "flv": 0.00101, "ts": 1.4e-5}
 HOUR = 3600
 # Worse than our last record. The speed depends on what else the machine does, the rest hardly.
 SLOWER, MORE_MEMORY, MORE_BYTES = 0.9, 1.05, 1.005
@@ -44,10 +44,11 @@ def run(*args):
     return done
 
 
-def nal_units(data):
-    """The NAL units of an Annex B stream without parameter sets, which a container keeps apart."""
+def nal_units(data, container):
+    """The NAL units of an Annex B stream without parameter sets, which a container keeps apart. MPEG-TS needs delimiters."""
+    skip = (7, 8, 9) if container == "ts" else (7, 8)
     units = (unit.rstrip(b"\0") for unit in data.split(b"\0\0\1"))
-    return [unit for unit in units if unit and unit[0] & 31 not in (7, 8)]
+    return [unit for unit in units if unit and unit[0] & 31 not in skip]
 
 
 def adts_packets(data):
@@ -131,7 +132,7 @@ def problem(args, row, container, sound, folder):
         if errors := run("ffmpeg", "-v", "error", "-nostdin", "-y", "-i", path, "-map", "0:v", "-c", "copy", "-f", "h264",
                          video, *sounds).stderr:
             return errors.strip()[-300:]
-        if nal_units(video.read_bytes()) != nal_units(source.read_bytes()):
+        if nal_units(video.read_bytes(), container) != nal_units(source.read_bytes(), container):
             return "the pictures changed"
         given = adts_packets(sound.read_bytes())
         for n, file in enumerate(audio):
@@ -290,8 +291,8 @@ def perform(args):
         raise ValueError("--seconds must be at least 60")
     if args.tracks is None:
         args.tracks = 1
-    if args.tracks < 1 or (args.container == "flv" and args.tracks > 1):
-        raise ValueError("--tracks must be at least 1, and FLV has only one")
+    if args.tracks < 1 or (args.container in ("flv", "ts") and args.tracks > 1):
+        raise ValueError("--tracks must be at least 1, and we write only one to FLV and MPEG-TS")
     if args.journal and args.container != "mp4":
         raise ValueError("--journal needs flat MP4")
     rows = selection.checked_streams(args)

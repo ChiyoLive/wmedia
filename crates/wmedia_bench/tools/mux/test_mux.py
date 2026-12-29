@@ -38,7 +38,11 @@ class MuxTests(unittest.TestCase):
 
     def test_streams_are_split_into_packets(self):
         stream = b"\0\0\0\1\x67set\0\0\0\1\x68set\0\0\1\x65a\0\0\3\0b\0\0\0\1\x41c"
-        self.assertEqual(mux.nal_units(stream), [b"\x65a\0\0\3\0b", b"\x41c"])
+        for container in mux.CONTAINERS:
+            self.assertEqual(mux.nal_units(stream, container), [b"\x65a\0\0\3\0b", b"\x41c"])
+        delimited = b"\0\0\0\1\x09\xf0\0\0\1\x41c"
+        self.assertEqual(mux.nal_units(delimited, "ts"), [b"\x41c"])
+        self.assertEqual(mux.nal_units(delimited, "mp4"), [b"\x09\xf0", b"\x41c"])
 
         def adts(data):
             size = len(data) + 7

@@ -50,6 +50,7 @@ const CODE: &[(&str, &str, &[&str])] = &[
     ("wmedia_format", "mp4_demux", &["mp4_demux"]),
     ("wmedia_format", "mp4_mux", &["mp4_mux"]),
     ("wmedia_format", "mpeg_ts_demux", &["mpeg_ts_demux"]),
+    ("wmedia_format", "mpeg_ts_mux", &["mpeg_ts_mux"]),
     ("wmedia_format", "ogg_demux", &["ogg_demux"]),
     ("wmedia_format", "wave_demux", &["wave_demux"]),
     ("wmedia_dsp", "h264", &["h264_enc", "h264_dec"]),

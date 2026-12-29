@@ -1,6 +1,14 @@
 // Its examples need these features, so other builds do not test them.
 #![cfg_attr(
-    any(not(doctest), all(feature = "mp4_demux", feature = "mp4_mux", feature = "flv_mux")),
+    any(
+        not(doctest),
+        all(
+            feature = "mp4_demux",
+            feature = "mp4_mux",
+            feature = "flv_mux",
+            feature = "mpeg_ts_mux"
+        )
+    ),
     doc = include_str!("../README.md")
 )]
 #![forbid(unsafe_code)]
@@ -32,26 +40,34 @@ pub trait Mp4CodecMapping {
 
 #[cfg(feature = "demux")]
 pub mod demux;
+#[cfg(feature = "mux")]
+mod error;
 #[cfg(feature = "flv_mux")]
 pub mod flv;
+#[cfg(feature = "mpeg_ts_mux")]
+mod mpeg_ts;
 // MP4 and FLV share the recording. Some of it serves only one of them.
-#[cfg(feature = "mux")]
+#[cfg(any(feature = "mp4_mux", feature = "flv_mux"))]
 #[cfg_attr(not(all(feature = "mp4_mux", feature = "flv_mux")), allow(dead_code))]
 mod journal;
-#[cfg(feature = "mux")]
+#[cfg(any(feature = "mp4_mux", feature = "flv_mux"))]
 #[cfg_attr(not(all(feature = "mp4_mux", feature = "flv_mux")), allow(dead_code))]
 mod mp4;
-#[cfg(feature = "mux")]
+#[cfg(any(feature = "mp4_mux", feature = "flv_mux"))]
 #[cfg_attr(not(all(feature = "mp4_mux", feature = "flv_mux")), allow(dead_code))]
 mod recording;
 #[cfg(feature = "mp4_mux")]
 mod recovery;
 #[cfg(feature = "mux")]
+pub use error::{MuxError, TrackError};
+#[cfg(any(feature = "mp4_mux", feature = "flv_mux"))]
 pub use journal::{Checkpoint, Journal};
-#[cfg(feature = "mux")]
+#[cfg(feature = "mpeg_ts_mux")]
+pub use mpeg_ts::MpegTsMuxer;
+#[cfg(any(feature = "mp4_mux", feature = "flv_mux"))]
 pub use recording::{
-    AudioTrack, AudioWrite, Capabilities, Container, Content, Finished, MuxError, Patch, Recording,
-    Started, TrackError, TrackReport,
+    AudioTrack, AudioWrite, Capabilities, Container, Content, Finished, Patch, Recording, Started,
+    TrackReport,
 };
 #[cfg(feature = "mp4_mux")]
 pub use recovery::{RecoverError, Recovered, Recovery};

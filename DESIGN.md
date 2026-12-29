@@ -26,7 +26,7 @@ Use an end-to-end media workflow to test how the components compose.
 
 - H.264 decoding (WebRTC/SRT subscriptions, imported videos)
 - Importing WebM with VP8 or VP9, including transparency, and HEVC and AV1 through hardware decoding
-- MP4, fMP4 and FLV muxing plus MP4, fMP4, MOV, MKV, WebM, MPEG-TS and FLV demuxing
+- MP4, fMP4, FLV and MPEG-TS muxing plus MP4, fMP4, MOV, MKV, WebM, MPEG-TS and FLV demuxing
 - Pixel format conversion and scaling (yuv420p / nv12 / bgra / rgba)
 - Audio resampling, Opus encoding and decoding, a pure Rust AAC-LC encoder and AAC decoder (§8.2)
 - Platform hardware codec backends (NVENC, D3D12, D3D11, Media Foundation, VideoToolbox, WebCodecs)
@@ -561,7 +561,7 @@ Expose a public mapping interface per container. [`Mp4CodecMapping`](crates/wmed
 | FLV | ✅ | ✅ | File import and RTMP streaming |
 | Raw H.264 Annex B | ✅ | ✅ | Debugging, testing |
 | MKV / WebM | — | ✅ | Importing video, including the alpha channel of WebM |
-| MPEG-TS | — | ✅ | SRT input |
+| MPEG-TS | ✅ | ✅ | SRT input and output |
 
 ### 7.3 Recording defaults to fMP4
 
@@ -569,7 +569,9 @@ Default to fMP4, emit the initialization segment early and commit complete fragm
 
 ### 7.4 MP4 with several sound tracks
 
-All containers share `Recording`. What a container cannot do is an error, and applications can ask `Container::capabilities`. Flat MP4 can add and end sound tracks while recording, without any effect on the picture or on other tracks.
+All files share `Recording`. What a container cannot do is an error, and applications can ask `Container::capabilities`. Flat MP4 can add and end sound tracks while recording, without any effect on the picture or on other tracks.
+
+MPEG-TS has its own `MpegTsMuxer`, because live transport needs the opposite of a file. `Recording` waits for a keyframe, moves its time to zero and has an end to write. `MpegTsMuxer` also takes sound alone, keeps the source times so that several streams stay comparable, and returns each packet at once.
 
 - The valid range of a track is `[start, end)` in absolute sample positions on the source timeline, at the sample rate of the track. The muxer only converts the origin of the recording and never subtracts preroll on its own.
 - The AAC packet before the start stays for the decoder, hidden by an edit list. Without it the position stays the same and the length of the preroll is reported. An end inside a packet is cut on the sample.

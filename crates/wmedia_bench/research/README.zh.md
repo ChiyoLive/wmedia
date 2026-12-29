@@ -54,7 +54,7 @@ wmedia、原生库和 FFmpeg 在同一台机器上串行轮换，三个程序各
 | [audio/enc](audio/enc/) | 音频编码器，每种格式一篇笔记，以及[原始测量记录](audio/enc/results.csv) | 英文 |
 | [audio/dec](audio/dec/) | 音频解码器，每种格式一篇笔记 | 英文 |
 | [demux](demux/) | 全部容器的读取器 | 英文 |
-| [mux](mux/) | MP4 和 FLV 封装器，以及[原始测量记录](mux/results.csv) | 英文 |
+| [mux](mux/) | MP4、FLV 和 MPEG-TS 封装器，以及[原始测量记录](mux/results.csv) | 英文 |
 | [video/dec](video/dec/) | 视频解码器，每种格式一篇笔记，以及[原始测量记录](video/dec/results.csv) | 英文 |
 | [video/enc/protocols](video/enc/protocols/) | 怎么测、怎样算通过 | 英文 |
 | [video/enc/common](video/enc/common/) | 所有平台通用的编码思路 | 英文 |
@@ -71,7 +71,7 @@ wmedia、原生库和 FFmpeg 在同一台机器上串行轮换，三个程序各
 
 ### 封装器
 
-- [MP4 与 FLV](mux/mux.md)：长时间录制的耗时、内存和文件大小
+- [MP4、FLV 与 MPEG-TS](mux/mux.md)：长时间录制的耗时、内存和文件大小
 
 ### 读取器
 
