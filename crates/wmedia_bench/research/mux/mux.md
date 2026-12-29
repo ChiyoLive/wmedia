@@ -1,6 +1,6 @@
-# MP4 and FLV writers
+# MP4, FLV and MPEG-TS writers
 
-Measured with the earlier `mux.py` driver. Use [`bench.py mux`](../../README.md#follow-the-muxers). [results.csv](results.csv) preserves the measurements below. Correctness is a condition for a measurement: FFmpeg reads all five speed streams back from all three containers with the same packets, times and keyframes.
+Measured with the earlier `mux.py` driver. Use [`bench.py mux`](../../README.md#follow-the-muxers). [results.csv](results.csv) preserves the measurements below, except for MPEG-TS, which is in [history.csv](history.csv). Correctness is a condition for a measurement: FFmpeg reads all five speed streams back from all three containers with the same packets, times and keyframes.
 
 ## Latest record
 
@@ -54,6 +54,19 @@ FFmpeg's values contain reading the MP4 file that it copies, so they are only fo
 - **Size.** 2 MB for each hour with one track and 17 MB with 33.
 - **Recovery.** Finish is the time of a recovery in the rows with the index only in the journal, 0.15 seconds for an hour with 33 tracks. It contains reading the journal from the cache of the system, but not the disk.
 - **Next to the table above.** The machine was slower than in the runs above. The build from before the journal took 17.1 microseconds right after these runs, and this one 17.5 without a journal.
+
+## MPEG-TS for live transport
+
+2026-12-29, commit 332ba2a, same machine and FFmpeg, median of three rounds, one hour with one sound track. FFmpeg reads all five speed streams back with the same packets, times and keyframes.
+
+| Stream | Microseconds per frame, wmedia / FFmpeg | Peak memory MiB, wmedia / FFmpeg | Bytes per frame beside the data |
+|---|---:|---:|---:|
+| bunny-60 | 2.4 / 18.3 | 17 / 28 | 568 |
+| openarena-30 | 2.3 / 15.3 | 19 / 27 | 682 |
+
+- **Time.** FFmpeg's values contain reading an MP4 file, as above, so the difference is not that of the writers alone.
+- **Memory.** Nothing is kept, so this is mostly the input clip.
+- **Size.** Each packet of 188 bytes has a header of at least 4, and the last packet of each picture and each unit of sound is filled up. That is more than in the other containers, 0.27 to 0.33 Mbit/s at 60 pictures per second.
 
 ## What this does not show
 
