@@ -1,5 +1,7 @@
 //! Drives the H.264 encoder. All reference tools run as separate processes.
 #[cfg(all(windows, target_pointer_width = "64"))]
+mod mf;
+#[cfg(all(windows, target_pointer_width = "64"))]
 mod nvenc;
 mod run;
 mod software;

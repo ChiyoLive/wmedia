@@ -42,6 +42,17 @@ These exist on 64-bit Windows. On other targets they compile nothing. See [wmedi
 | `vp9_dxva` | VP9 decoding through Direct3D 12 and 11 | `hw::dxva` |
 | `av1_dxva` | AV1 decoding through Direct3D 12 and 11 | `hw::dxva` |
 
+### Codecs of the operating system
+
+These use codecs that are already installed, so no implementation of the codec is compiled. They exist on 64-bit Windows, and compile nothing on other targets. See [wmedia_hw](../wmedia_hw/README.md#media-foundation).
+
+| Feature | Compiles | Module |
+|---|---|---|
+| `h264_mf_enc` | H.264 encoding with the encoders of Windows and of the GPU vendors | `hw::mf` |
+| `h264_mf_dec` | H.264 decoding with the decoder of Windows | `hw::mf` |
+| `aac_mf_enc` | AAC-LC encoding with the encoder of Windows | `hw::mf` |
+| `aac_mf_dec` | AAC-LC and HE-AAC decoding with the decoder of Windows. For `audio_file` the application [passes it in](../wmedia_audio_file/README.md#other-decoders) | `hw::mf` |
+
 ### Containers
 
 All of them are in the module `format`. See [wmedia_format](../wmedia_format/README.md).
@@ -68,7 +79,7 @@ These contain interfaces, stream descriptions and headers. None of them has an e
 | `h264`, `h265`, `vp9`, `av1`, `aac`, `opus` | Stream descriptions and headers of the codec |
 | `format` | What the containers share |
 | `audio` | The [stereo downmix](../wmedia_audio/README.md) and what the AAC codecs share |
-| `audio_file` | [Playback of an audio track](../wmedia_audio_file/README.md) with trimming and seeks. Decodes only PCM alone. Enables `format` |
+| `audio_file` | [Playback of an audio track](../wmedia_audio_file/README.md) with trimming and seeks. Decodes only PCM alone, or with a decoder that the application passes in. Enables `format` |
 | `hw` | Devices and textures of Direct3D |
 | `scale` | [CPU pixel conversion and resizing](../wmedia_scale/README.md) |
 | `dsp` | [Kernels](../wmedia_dsp/README.md) of the enabled codecs |

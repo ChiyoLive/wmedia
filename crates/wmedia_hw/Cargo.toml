@@ -16,14 +16,20 @@ h264_dxva = ["dxva", "dep:wmedia_h264", "wmedia_h264/decode"]
 h265_dxva = ["dxva", "dep:wmedia_h265", "wmedia_h265/decode"]
 vp9_dxva = ["dxva", "dep:wmedia_vp9", "wmedia_vp9/decode"]
 av1_dxva = ["dxva", "dep:wmedia_av1", "wmedia_av1/decode"]
-# What the decoders share. The features above enable it.
+aac_mf_dec = ["mf", "dep:wmedia_aac"]
+aac_mf_enc = ["mf", "dep:wmedia_aac"]
+h264_mf_dec = ["mf", "dep:wmedia_h264", "wmedia_h264/decode"]
+h264_mf_enc = ["mf", "dep:wmedia_h264"]
+# What the codecs of one interface share. The features above enable them.
 dxva = []
+mf = ["dep:windows-core"]
 
 [package.metadata.docs.rs]
 all-features = true
 default-target = "x86_64-pc-windows-msvc"
 
 [target.'cfg(windows)'.dependencies]
+wmedia_aac = { workspace = true, optional = true }
 wmedia_core.workspace = true
 wmedia_h264 = { workspace = true, optional = true }
 wmedia_h265 = { workspace = true, optional = true }
@@ -39,11 +45,18 @@ windows = { version = "0.62", features = [
     "Win32_Media",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
     "Win32_System_Threading",
+    "Win32_System_Variant",
 ] }
+# The macro that implements a callback names this crate.
+windows-core = { version = "0.62", optional = true }
 
 [dev-dependencies]
+wmedia_audio = { workspace = true, features = ["aac_enc", "aac_dec", "he_aac_dec"] }
 wmedia_format = { workspace = true, features = ["mp4_demux", "mp4_mux"] }
 wmedia_h264 = { workspace = true, features = ["entropy"] }
 wmedia_h264_dec.workspace = true

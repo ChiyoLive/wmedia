@@ -1,9 +1,9 @@
 //! Encodes one input once and prints what it took.
 //!
 //! `tools/bench.py video enc h264` runs this command and measures the process.
-#[cfg(all(windows, target_pointer_width = "64"))]
-use super::nvenc;
 use super::{frame_interval, read_plane, software};
+#[cfg(all(windows, target_pointer_width = "64"))]
+use super::{mf, nvenc};
 use crate::{Result, video::percentile};
 use clap::{Args, ValueEnum, value_parser};
 use std::{
@@ -26,16 +26,24 @@ enum Backend {
     /// First NVIDIA GPU, through Direct3D 11
     #[cfg(all(windows, target_pointer_width = "64"))]
     NvencD3d11,
+    /// Encoder of Windows on the processor
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    MfSoftware,
+    /// First encoder of a GPU vendor in Windows
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    MfHardware,
 }
 
 /// How to encode. NVENC uses preset P4.
 #[derive(Clone, Copy, ValueEnum)]
 pub(super) enum Settings {
-    /// Each packet comes before the next picture. Not for NVENC
+    /// Each packet comes before the next picture. Only for our encoder
     Zero,
-    /// NVENC is tuned for low latency, without B pictures
+    /// NVENC is tuned for low latency, without B pictures. The encoders of
+    /// Windows keep no pictures
     Live,
-    /// NVENC is tuned for quality, with two B pictures in a row
+    /// NVENC is tuned for quality, with two B pictures in a row. The encoder
+    /// of Windows on the processor has them too
     Recording,
 }
 
@@ -93,6 +101,9 @@ pub(super) struct Rate {
     /// Quality of the software encoder
     #[arg(long, value_parser = value_parser!(u8).range(..=51))]
     pub crf: Option<u8>,
+    /// Quality of the encoders of Windows. They take no other
+    #[arg(long, value_parser = value_parser!(u8).range(1..=100))]
+    pub quality: Option<u8>,
     /// Bit/s on average, with a buffer of one second
     #[arg(long, value_parser = value_parser!(u32).range(1..))]
     pub bitrate: Option<u32>,
@@ -122,6 +133,10 @@ pub fn run(run: &Run) -> Result<()> {
         Backend::NvencD3d12 => nvenc::run(run, wmedia_hw::d3d::Interface::D3d12),
         #[cfg(all(windows, target_pointer_width = "64"))]
         Backend::NvencD3d11 => nvenc::run(run, wmedia_hw::d3d::Interface::D3d11),
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        Backend::MfSoftware => mf::run(run, false),
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        Backend::MfHardware => mf::run(run, true),
     }
 }
 

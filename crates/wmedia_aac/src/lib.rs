@@ -158,6 +158,29 @@ impl AudioSpecificConfig {
         }
     }
 
+    /// An access unit without sound. A decoder that is behind its input still
+    /// returns the end of the sound before it.
+    pub fn silence(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        // Long blocks without any bands, and no tools. All fields are zero.
+        const INFO: usize = 1 + 2 + 1 + 6 + 1;
+        const TOOLS: usize = 3;
+        let (mut single, mut low, mut pair) = (0, 0, 0);
+        for element in self.elements() {
+            let (id, count, bits) = match element.channels {
+                Channels::Single(_) => (0, &mut single, 8 + INFO + TOOLS),
+                Channels::Pair(..) => (1, &mut pair, 1 + 2 * (8 + INFO + TOOLS)),
+                Channels::Low => (3, &mut low, 8 + INFO + TOOLS),
+            };
+            w.bits(id, 3);
+            w.bits(element.tag.unwrap_or(*count).into(), 4);
+            (0..bits).for_each(|_| w.bits(0, 1));
+            *count += 1;
+        }
+        w.bits(7, 3);
+        w.data
+    }
+
     /// Read a description. Data after the known syntax is ignored.
     pub fn read(data: &[u8]) -> Result<Self, Error> {
         let mut r = Reader { data, position: 0 };
@@ -374,6 +397,23 @@ mod tests {
             (1 << 24, 2, Error::Range),
         ] {
             assert_eq!(AudioSpecificConfig::lc(media(rate, channels)), Err(error));
+        }
+    }
+
+    #[test]
+    fn silence_has_every_element() {
+        for (config, bits) in [
+            (&[0x11, 0x88][..], 7 + 22 + 3),
+            (&[0x11, 0x90], 7 + 45 + 3),
+            (&[0x11, 0xb0], 4 * 7 + 2 * 22 + 2 * 45 + 3),
+        ] {
+            let silence = AudioSpecificConfig::read(config).unwrap().silence();
+            assert_eq!(silence.len(), usize::div_ceil(bits, 8));
+            let mut r = Reader {
+                data: &silence,
+                position: bits - 3,
+            };
+            assert_eq!(r.bits(3), Ok(7));
         }
     }
 

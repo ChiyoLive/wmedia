@@ -31,6 +31,9 @@ use wmedia_core::{
     StreamDesc, SubmitError, Threads, TimeBase, Timestamp, Video, Yuv420p,
 };
 
+#[cfg(all(windows, target_pointer_width = "64"))]
+const ONLY_H264: &str = "the backend mf decodes only H.264";
+
 /// Name of a part of a standard that a decoder lacks.
 type Feature = String;
 
@@ -46,6 +49,9 @@ pub enum Backend {
     /// First GPU with a decoder, through Direct3D 11
     #[cfg(all(windows, target_pointer_width = "64"))]
     D3d11,
+    /// Decoder of Windows on the processor, only for H.264
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    Mf,
 }
 
 /// What a format or a backend adds to the driver. The value holds what an

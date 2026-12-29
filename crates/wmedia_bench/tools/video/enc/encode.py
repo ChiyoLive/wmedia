@@ -33,7 +33,9 @@ RECORDS = records.Records("encoder", ("gpu", "driver", "encoder", "backend", "ve
                           # FFmpeg gives NVENC no pictures from Direct3D 12, so one run serves both.
                           free=("backend",))
 SOFTWARE = "software"
-BACKENDS = (SOFTWARE, "nvenc-d3d12", "nvenc-d3d11")
+# The encoders of Windows and what tells FFmpeg to take the same one.
+MF = {"mf-software": 0, "mf-hardware": 1}
+BACKENDS = (SOFTWARE, "nvenc-d3d12", "nvenc-d3d11", *MF)
 SETTINGS = tracks.MODES
 # Stream locks carry frame counts, but no playback rate. The GPU, mux and decode trials use 60 Hz.
 STREAM_FPS = Fraction(60)
@@ -47,11 +49,17 @@ QP = "qp=28"
 NVENC = ["-c:v", "h264_nvenc", "-preset", "p4", "-profile:v", "high", "-g", 120, "-rc", "constqp", "-qp", 28,
          "-i_qfactor", 1, "-i_qoffset", 0, "-b_qfactor", 1, "-b_qoffset", 0]
 GPU_SETTINGS = {"live": ["-tune", "ll", "-bf", 0], "recording": ["-tune", "hq", "-bf", 2]}
+# Media Foundation. The pictures come from memory.
+MF_POINT = "quality=70"
+MF_SETTINGS = {"live": ["-bf", 0], "recording": ["-bf", 2]}
 # How many times as long the longer of two runs is.
 REPEAT = 5
 # Same settings, same work: how far our stream may be from FFmpeg's.
 SIZE = 0.01
 PSNR = 0.1
+# FFmpeg cannot switch on CABAC or the low latency of the software encoder of Windows. The first makes our stream
+# smaller, the second makes it larger, because it cuts each picture into several slices.
+FREE_SIZE = (-0.2, 0.05)
 
 X264 = {"zero": ["-preset", "veryfast", "-tune", "zerolatency"],
         "live": ["-preset", "veryfast"], "recording": ["-preset", "medium"]}
@@ -92,11 +100,15 @@ class Case:
     def software(self):
         return self.backends == (SOFTWARE,)
 
+    @property
+    def mf(self):
+        return self.backends[0] in MF
+
     def repeat_raw(self, frames):
         if frames <= self.source.frames:
             return False
         if self.software or not self.source.size or frames != self.source.frames * REPEAT:
-            raise ValueError(f"{self}: only the longer NVENC raw trial can repeat its input")
+            raise ValueError(f"{self}: only the longer trial of a system encoder can repeat its input")
         return True
 
     def about(self):
@@ -106,6 +118,8 @@ class Case:
     def protocol(self, args):
         source = self.source
         prefix = f"h264/{source.size or 'stream'}/{source.fps}Hz/{source.frames}frames"
+        if self.mf:
+            return f"{prefix}/mf-g120/x{REPEAT}"
         if not self.software:
             return f"{prefix}/nvenc-p4-g120/x{REPEAT}"
         policy = f"high/g{tracks.keyint(self.settings, source.fps)}/slices={self.slices}/x264={self.reference_threads or 'auto'}"
@@ -129,7 +143,7 @@ def inputs(args):
             raw = selection.clips("video", args.manifest, args.split, raw_names)
         if stream_names:
             encoded = selection.encoded(args, names=stream_names, locked=locked)
-    if encoded and not any(b != SOFTWARE for b in args.backend):
+    if encoded and not any(b.startswith("nvenc") for b in args.backend):
         raise ValueError("encoded input requires an NVENC backend")
     if any(r["needs"] or not int(r["frames"]) for r in encoded.values()):
         raise ValueError("NVENC requires decodable, non-empty video")
@@ -150,13 +164,16 @@ def cases(args):
         if args.input and name not in args.input:
             continue
         previous = len(found)
-        gpus = tuple(b for b in args.backend if b != SOFTWARE and (not source.size or b == "nvenc-d3d11"))
+        gpus = tuple(b for b in args.backend if b.startswith("nvenc") and (not source.size or b == "nvenc-d3d11"))
         for settings in args.settings:
             if source.size and SOFTWARE in args.backend:
                 point = source.points(settings)[1 if settings == "recording" else 2]
                 found.append(Case(source, settings, point, (SOFTWARE,), threads, slices, 0 if auto else threads))
             if gpus and settings in GPU_SETTINGS:
                 found.append(Case(source, settings, QP, gpus))
+            if source.size and settings in MF_SETTINGS:
+                # Each is compared with itself inside FFmpeg.
+                found += [Case(source, settings, MF_POINT, (b,)) for b in args.backend if b in MF]
         if len(found) == previous:
             raise ValueError(f"no input fits these options for {name}")
     if not found:
@@ -178,6 +195,10 @@ def ffmpeg(case, frames, *output, executable="ffmpeg"):
         rate = ["-crf", value] if kind == "crf" else ["-b:v", value, "-maxrate", value, "-bufsize", value]
         codec = ["-c:v", "libx264", "-profile:v", "high", "-threads:v", case.reference_threads,
                  *X264[case.settings], "-g", tracks.keyint(case.settings, case.source.fps), *rate]
+    elif case.mf:
+        hardware, (_, value) = [], case.point.split("=")
+        codec = ["-c:v", "h264_mf", "-hw_encoding", MF[case.backends[0]], "-profile:v", 100, "-g", 120,
+                 "-rate_control", "quality", "-quality", value, *MF_SETTINGS[case.settings], "-pix_fmt", "nv12"]
     else:
         hardware = [] if case.source.size else ["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"]
         codec = [*NVENC, *GPU_SETTINGS[case.settings]]
@@ -255,22 +276,23 @@ def encoded(args, case, backend, frames, metrics=("psnr",)):
                 **quality(case.source, stream, frames, metrics, sums, args.vmaf_step)}
 
 
-def compare(ours, other):
-    """What is wrong with our NVENC stream next to that of the reference, or nothing."""
+def compare(ours, other, sizes=(-SIZE, SIZE)):
+    """What is wrong with our stream next to that of the same encoder in FFmpeg, or nothing."""
     size, psnr = ours["kbps"] / other["kbps"] - 1, ours["psnr"] - other["psnr"]
-    if abs(size) > SIZE or abs(psnr) > PSNR:
+    if not sizes[0] <= size <= sizes[1] or abs(psnr) > PSNR:
         return f"has {size:+.1%} bytes and {psnr:+.2f} dB next to FFmpeg, so the settings differ"
     return ""
 
 
 def verify(args, case):
     """Encode one input with everybody and yield what is wrong."""
-    # x264 is another encoder with other results. NVENC is the same one for both.
+    # x264 is another encoder with other results. The others are the same one for both.
     other = None if case.software else encoded(args, case, None, case.source.frames)
     for backend in case.backends:
         try:
             ours = encoded(args, case, backend, case.source.frames)
-            text = compare(ours, other) if other else ""
+            sizes = {"sizes": FREE_SIZE} if backend == "mf-software" else {}
+            text = compare(ours, other, **sizes) if other else ""
         except ValueError as error:
             text = str(error)
         if text:
@@ -349,7 +371,8 @@ def measure(args, version, case):
         if backend:
             result |= cpu_load.alone(cpu, lambda b=backend: latency(args, case, b))
         rows += RECORDS.rows(args, version, result, protocol=case.protocol(args), **about, encoder=encoder, **case.about(),
-                             backend=backend or (SOFTWARE if case.software else REFERENCE))
+                             backend=backend or (REFERENCE if len(case.backends) > 1 or not (case.software or case.mf)
+                                                 else case.backends[0]))
     return rows
 
 
@@ -383,7 +406,8 @@ def table(rows):
                      f"| {ours['fps']:.0f} / {other['fps']:.0f} | {ratio:.0%} | {ours['cpu']:.2f} / {other['cpu']:.2f} "
                      f"| {ours['memory']:.0f} / {other['memory']:.0f} | {delays} | {ours['first_packet']:.0f} |")
     means = ", ".join(f"{geometric_mean(v):.0%} for {k}" for k, v in ratios.items())
-    cards = sorted({f"{r['gpu']} with driver {r['driver']}" for r in rows if r["gpu"]})
+    # Media Foundation names the encoder and no driver.
+    cards = sorted({r["gpu"] + (f" with driver {r['driver']}" if r["driver"] else "") for r in rows if r["gpu"]})
     return "\n".join(lines) + f"\n\n{''.join(f'{card}. ' for card in cards)}Mean speed relative to FFmpeg: {means}."
 
 
@@ -517,15 +541,15 @@ def report(args):
 
     rows = [r for r in RECORDS.read(args.results) if selected(r)]
 
-    def wanted(software):
+    def wanted(kind):
         return lambda row: (selected(row) and row["metric"] not in ("kbps", *QUALITY)
-                            and bool(row["gpu"]) != software
+                            and row["backend"].split("-")[0] == kind
                             and (row["encoder"] == "ffmpeg" or row["backend"] in args.backend))
     ok, printed = True, False
-    for software in (True, False):
-        if any(wanted(software)(row) and row["encoder"] == records.OURS for row in rows):
-            print(f"## Speed of {'the software encoder' if software else 'NVENC'}\n")
-            ok &= RECORDS.report(args.results, machine, wanted(software), table,
+    for kind, name in ((SOFTWARE, "the software encoder"), ("nvenc", "NVENC"), ("mf", "the encoders of Windows")):
+        if any(wanted(kind)(row) and row["encoder"] == records.OURS for row in rows):
+            print(f"## Speed of {name}\n")
+            ok &= RECORDS.report(args.results, machine, wanted(kind), table,
                                  "{input_id} for {settings} on {backend}".format_map)
             printed = True
     curves = [row for row in rows if row["metric"] in ("kbps", *QUALITY)]

@@ -22,7 +22,7 @@ class EncodeTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         self.args = SimpleNamespace(bin="wmedia_bench", ear="audio_quality", encoder="aac", format="aac", bitrate=[128_000], jobs=1,
-                                    reference="ffmpeg", channels=2,
+                                    reference="ffmpeg", channels=2, backend="software",
                                     rounds=3, save=False, input=None, split=None, machine="cpu", csv=None, results=self.folder / "results.csv")
 
     def fake(self, stderr="", more=1024, delay=1024):
@@ -111,6 +111,22 @@ class EncodeTests(unittest.TestCase):
         self.assertRaises(ValueError, encode.report, self.args)
         self.args.format = "aac"
         self.assertTrue(self.report()[0])
+
+    def test_the_encoder_of_windows_has_its_own_history(self):
+        self.args.bitrate, self.args.backend = None, "mf"
+        self.record("1")
+        self.assertRaises(ValueError, encode.report, self.args)
+        row = {"machine": "cpu", "metric": "kbps", "value": "128", "encoder": "wmedia", "input_id": "clip",
+               "bitrate": "128000"}
+        for protocol, shown in (("aac/aac_mf/stereo/48000/x5", True), ("aac/aac/stereo/48000/x5", False)):
+            with (patch.object(encode.RECORDS, "read", return_value=[row | {"protocol": protocol}]),
+                  patch.object(encode.RECORDS, "report", return_value=True) as report):
+                if shown:
+                    self.assertTrue(self.report()[0])
+                else:
+                    self.assertRaises(ValueError, encode.report, self.args)
+                self.assertEqual(report.called, shown)
+        self.assertIn("--backend mf", " ".join(map(str, encode.ours(self.args, "a", 1))))
 
     def test_speed_leaves_out_the_start(self):
         def run(_, __, seconds):

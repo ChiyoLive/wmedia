@@ -29,7 +29,7 @@ Use an end-to-end media workflow to test how the components compose.
 - MP4, fMP4 and FLV muxing plus MP4, fMP4, MOV, MKV, WebM, MPEG-TS and FLV demuxing
 - Pixel format conversion and scaling (yuv420p / nv12 / bgra / rgba)
 - Audio resampling, Opus encoding and decoding, a pure Rust AAC-LC encoder and AAC decoder (§8.2)
-- Platform hardware codec backends (NVENC, D3D12, D3D11, VideoToolbox, WebCodecs)
+- Platform hardware codec backends (NVENC, D3D12, D3D11, Media Foundation, VideoToolbox, WebCodecs)
 
 ### 1.3 Supported platforms
 
@@ -138,7 +138,7 @@ flowchart TD
 | `wmedia_audio_file` | Selected file track decoding and sample trimming | core, dsp, format, audio, aac, opus, vorbis |
 | `wmedia_audio` | AAC-LC encoder and decoder, optional HE-AAC decoder, stereo downmix; later resampling | core, aac, dsp |
 | `wmedia_opus` | Opus stream descriptions, packet framing and optional SILK, Hybrid and CELT sessions | core, dsp (with a codec) |
-| `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1 |
+| `wmedia_hw` | Platform hardware backends: Direct3D devices and textures, NVENC, D3D12 and D3D11 decoding, Media Foundation, VideoToolbox, WebCodecs | core, h264, h265, vp9, av1, aac |
 | `wmedia` | Feature-gated facade | core, other components optional |
 | `wmedia_bench` | Private benchmark, quality and conformance harness against OpenH264, x264, FFmpeg, libopus and libvpx | core, h264, h264_enc, h264_dec, h265, vp9, vpx_dec, av1, hw, aac, audio, audio_file, opus, format, scale |
 
@@ -147,7 +147,7 @@ flowchart TD
 An application decides which codecs its binary contains, for example because of patents. The [complete table](crates/wmedia/README.md#features) lists all features. They follow these rules:
 
 - By default nothing but `wmedia_core` is compiled. Every codec and every container has to be enabled explicitly.
-- Each codec has a feature for each direction and implementation: `h264_enc` and `h264_dec` in software, `h264_nvenc` and `h264_dxva` on the GPU. Containers have `<name>_demux` and `<name>_mux`. Names use underscores and are the same in the facade and in the crate that has the code.
+- Each codec has a feature for each direction and implementation: `h264_enc` and `h264_dec` in software, `h264_nvenc` and `h264_dxva` on the GPU, `h264_mf_enc` and `h264_mf_dec` with the codecs of the operating system. Containers have `<name>_demux` and `<name>_mux`. Names use underscores and are the same in the facade and in the crate that has the code.
 - A feature enables the shared module that it needs, such as `hw` or `audio_file`. It never enables another codec or container.
 - `he_aac_dec` extends `aac_dec`. It has no effect alone and does not enable `aac_dec`.
 - Shared modules contain interfaces, stream descriptions and headers. If one of them needs code of a codec, that code goes behind a feature of its crate.
@@ -616,6 +616,9 @@ For file playback, [`wmedia_audio_file`](crates/wmedia_audio_file/README.md) acc
 - VP9 and AV1 can change the size with any picture. The textures then get the new size, and the decoder object stays, because NVIDIA's driver keeps the VP9 probabilities in it. AV1 frames always have their film grain, as the specification says. References have none, so Direct3D 12 needs a second texture for each of these frames.
 - Both interfaces take the same picture parameters, so parsing and reference management are shared and only submission and textures differ. VP8 stays in software, because NVIDIA's driver offers it in neither interface.
 - Never switch backends or change a setting silently. A missing driver, an old driver, an unsupported setting, a full session limit and a failure while encoding are distinct errors. The application decides what to do next.
+- Codecs of the operating system: Media Foundation gives H.264 and AAC on Windows in both directions, so an application can leave the software codecs out of its build. They implement the same session traits. `mf::probe` lists what is installed and whether it runs on a GPU, and the application opens one entry. Media Foundation is loaded at run time because the N editions of Windows lack it. VideoToolbox and AudioToolbox will follow the same scheme with features such as `h264_vt_dec`.
+- What Windows does not report is tested and refused. Its encoders accept a new bitrate in the modes with a variable rate and ignore it, so `set_bitrate` is an error there. The time that the decoder gives to its first frame can be made up, so our code finds that frame by its display order.
+- `FileDecoder::with_decoder` in `wmedia_audio_file` takes any decoder session, so that crate does not depend on `wmedia_hw`.
 - wasm: WebCodecs (`VideoEncoder`/`VideoDecoder`/`AudioEncoder`).
 - Probe browser H.264 and AAC configurations asynchronously. Report unsupported configurations. Measure wasm performance directly. See §2 for the pre-release licensing review.
 

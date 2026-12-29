@@ -741,6 +741,7 @@ dependencies = [
  "wmedia_core",
  "wmedia_dsp",
  "wmedia_format",
+ "wmedia_hw",
  "wmedia_opus",
  "wmedia_vorbis",
 ]
@@ -865,6 +866,9 @@ name = "wmedia_hw"
 version = "0.1.0"
 dependencies = [
  "windows",
+ "windows-core",
+ "wmedia_aac",
+ "wmedia_audio",
  "wmedia_av1",
  "wmedia_core",
  "wmedia_format",

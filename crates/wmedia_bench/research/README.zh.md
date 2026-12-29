@@ -59,7 +59,7 @@ wmedia、原生库和 FFmpeg 在同一台机器上串行轮换，三个程序各
 | [video/enc/protocols](video/enc/protocols/) | 怎么测、怎样算通过 | 英文 |
 | [video/enc/common](video/enc/common/) | 所有平台通用的编码思路 | 英文 |
 | [video/enc/mac](video/enc/mac/) | NEON、线程和 Apple Silicon 上的结果 | 英文 |
-| [video/enc/windows](video/enc/windows/) | AVX2、CPU 调度、PGO、NVENC 和 Windows 上的结果，以及编码器的[原始测量记录](video/enc/results.csv) | 中文 |
+| [video/enc/windows](video/enc/windows/) | AVX2、CPU 调度、PGO、NVENC、Media Foundation 和 Windows 上的结果，以及编码器的[原始测量记录](video/enc/results.csv) | 中文 |
 | [video/enc/gte](video/enc/gte/) | 几何张量编码器研究线 | 英文 |
 
 ### 音频
@@ -109,6 +109,7 @@ wmedia、原生库和 FFmpeg 在同一台机器上串行轮换，三个程序各
 - [PGO](video/enc/windows/pgo.md)：按实际运行数据优化的构建
 - [H.264 软件编码器](video/enc/windows/h264.md)：每次提交与 x264 对比的速度和画质
 - [NVENC](video/enc/windows/nvenc.md)：与 FFmpeg 对比速度和延迟，以及 D3D12 为什么更慢
+- [Media Foundation](video/enc/windows/media_foundation.md)：Windows 自带的编码器与 FFmpeg 对比，以及码率控制的表现
 
 ### 视频：研究线与测试方法
 

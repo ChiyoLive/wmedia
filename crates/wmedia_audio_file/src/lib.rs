@@ -1,22 +1,22 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod external;
 #[cfg(feature = "flac_dec")]
 mod flac;
 #[cfg(feature = "mp3_dec")]
 mod mp3;
 mod pcm;
 
-use std::{ops::Range, sync::Arc};
+use external::External;
+use std::{ops::Range, sync::Arc, task::Waker, time::Duration};
 #[cfg(feature = "aac_dec")]
 use wmedia_aac::{AudioSpecificConfig, Profile};
 #[cfg(feature = "aac_dec")]
 use wmedia_audio::aac::AacDecoder;
-#[cfg(any(feature = "aac_dec", feature = "opus_dec"))]
-use wmedia_core::Decoder;
 use wmedia_core::{
-    AnyPacket, AnyStream, Audio, CodecId, Output, Packet, PcmBlock, Rounding, Session, Speaker,
-    StreamDesc, SubmitError, TimeBase, Timestamp,
+    AnyPacket, AnyStream, Audio, CodecId, Decoder, Output, Packet, PcmBlock, Rounding, Session,
+    Speaker, StreamDesc, SubmitError, TimeBase, Timestamp,
 };
 use wmedia_format::demux::{Sample, Track};
 #[cfg(feature = "opus_dec")]
@@ -38,6 +38,9 @@ pub enum Error {
     Timestamp,
     /// Refused an excessive size before allocating.
     Limit(&'static str),
+    /// The decoder from [FileDecoder::with_decoder] failed.
+    /// [FileDecoder::decoder_error] tells why.
+    Decoder,
 }
 
 impl std::fmt::Display for Error {
@@ -49,6 +52,7 @@ impl std::fmt::Display for Error {
             Self::Damaged(s) => write!(f, "damaged {s}"),
             Self::Timestamp => f.write_str("missing or out-of-range audio timestamp"),
             Self::Limit(s) => write!(f, "audio limit exceeded ({s})"),
+            Self::Decoder => f.write_str("the supplied audio decoder failed"),
         }
     }
 }
@@ -82,6 +86,7 @@ enum Engine {
     Aac(Box<AacDecoder>, Vec<Speaker>),
     #[cfg(feature = "opus_dec")]
     Opus(Box<OpusDecoder>),
+    External(Box<External>),
 }
 
 #[cfg(feature = "vorbis_dec")]
@@ -146,6 +151,7 @@ impl Engine {
         match self {
             #[cfg(feature = "aac_dec")]
             Self::Aac(..) => true,
+            Self::External(d) => d.is_aac(),
             _ => false,
         }
     }
@@ -164,13 +170,16 @@ impl Engine {
             Self::Aac(d, _) => one(d.as_mut(), packet, "AAC access unit").map(Some),
             #[cfg(feature = "opus_dec")]
             Self::Opus(d) => one(d.as_mut(), packet, "Opus packet").map(Some),
+            // Its sound comes later.
+            Self::External(_) => Ok(None),
         }
     }
 
-    fn delay(&self) -> usize {
+    fn delay(&self, output: Audio) -> usize {
         match self {
             #[cfg(feature = "aac_dec")]
             Self::Aac(d, _) => d.extension_delay(),
+            Self::External(d) => d.delay(output),
             _ => 0,
         }
     }
@@ -232,7 +241,39 @@ impl FileDecoder {
             return Err(Error::NotAudio);
         };
         let engine = Engine::new(stream, track.presentation.as_ref())?;
-        Ok(Self {
+        Ok(Self::open(track, stream, target, engine))
+    }
+
+    /// Like [new](Self::new) with a decoder from elsewhere, for example of the
+    /// operating system. It needs no decoder feature of this crate.
+    ///
+    /// The decoder returns at most one block for each packet, in the same
+    /// order and with the timestamp of the packet, but possibly later. The
+    /// sound of HE-AAC lags behind by the filter delay of the standard. This
+    /// type then does the same as with its own decoders. Two things differ:
+    /// - [last_trim](Self::last_trim) changes in [receive](Self::receive)
+    ///   instead of [send](Self::send).
+    /// - [receive](Self::receive) can return [Pending](Output::Pending) if the
+    ///   decoder does.
+    pub fn with_decoder<D>(track: &Track, target: Option<Timestamp>, decoder: D) -> Result<Self>
+    where
+        D: Decoder<Media = Audio, Frame = PcmBlock> + Send + 'static,
+        D::Error: std::error::Error + Send + Sync + 'static,
+    {
+        let AnyStream::Audio(stream) = &track.stream else {
+            return Err(Error::NotAudio);
+        };
+        let engine = Engine::External(Box::new(External::new(stream, decoder)?));
+        Ok(Self::open(track, stream, target, engine))
+    }
+
+    fn open(
+        track: &Track,
+        stream: &Arc<StreamDesc<Audio>>,
+        target: Option<Timestamp>,
+        engine: Engine,
+    ) -> Self {
+        Self {
             id: track.id,
             stream: stream.clone(),
             engine,
@@ -245,7 +286,15 @@ impl FileDecoder {
             trim: None,
             finished: false,
             compensate: true,
-        })
+        }
+    }
+
+    /// The last failure of the decoder from [with_decoder](Self::with_decoder).
+    pub fn decoder_error(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+        match &self.engine {
+            Engine::External(d) => d.error.as_deref(),
+            _ => None,
+        }
     }
 
     /// Use this only when the file's edit already accounts for the decoder's
@@ -261,6 +310,9 @@ impl FileDecoder {
             Engine::Pcm(p) if p.speakers.is_some() => p.speakers.as_deref(),
             #[cfg(feature = "aac_dec")]
             Engine::Aac(_, s) if s.len() == media.channels.get() as usize => Some(s),
+            Engine::External(d) if d.speakers.len() == media.channels.get() as usize => {
+                Some(&d.speakers)
+            }
             _ => match media.channels.get() {
                 1 => Some(MONO),
                 2 => Some(STEREO),
@@ -299,20 +351,45 @@ impl FileDecoder {
         if sample.track != self.id || (packet.stream != self.stream) {
             return Err(SubmitError::Unsupported(sample));
         }
-        if let Err(e) = self.submit(packet, sample.discard_padding_ns) {
-            return Err(SubmitError::Failed(sample, e));
+        match self.submit(packet, sample.discard_padding_ns) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SubmitError::Full(sample)),
+            Err(e) => Err(SubmitError::Failed(sample, e)),
         }
-        Ok(())
     }
 
-    fn submit(&mut self, packet: &Packet<Audio>, padding: i64) -> Result<()> {
+    /// Where the file ends the sound of a packet.
+    fn end_of(&self, packet: &Packet<Audio>, at: Timestamp) -> Result<Option<Timestamp>> {
+        // An MP4 sample table can shorten the last AAC access unit even without an edit.
+        let Some(duration) = packet.timing.duration.filter(|_| self.engine.is_aac()) else {
+            return Ok(None);
+        };
+        let time_base = self.stream.time_base;
+        let ticks = at
+            .rescale(time_base, Rounding::Nearest)
+            .ok_or(Error::Timestamp)?
+            .ticks
+            .checked_add(i64::try_from(duration).map_err(|_| Error::Timestamp)?)
+            .ok_or(Error::Timestamp)?;
+        Ok(Some(Timestamp { ticks, time_base }))
+    }
+
+    /// Returns false if the decoder has no room.
+    fn submit(&mut self, packet: &Packet<Audio>, padding: i64) -> Result<bool> {
         let time_base = self.stream.time_base;
         let at = packet
             .timing
             .pts
             .map(|ticks| Timestamp { ticks, time_base })
-            .or(self.next)
+            .or(match &self.engine {
+                Engine::External(d) => d.next,
+                _ => self.next,
+            })
             .ok_or(Error::Timestamp)?;
+        let end = self.end_of(packet, at)?;
+        if let Engine::External(d) = &mut self.engine {
+            return d.send(packet, at, end, padding);
+        }
         let preroll = self.engine.is_mp3()
             && at.ticks > 0
             && self
@@ -327,26 +404,10 @@ impl FileDecoder {
         let block = self.engine.decode(packet, preroll)?;
         self.trim = None;
         if let Some(block) = block {
-            // An MP4 sample table can shorten the last AAC access unit even without an edit.
-            self.end = if self.engine.is_aac()
-                && let Some(duration) = packet.timing.duration
-            {
-                let end = at
-                    .rescale(time_base, Rounding::Nearest)
-                    .ok_or(Error::Timestamp)?
-                    .ticks
-                    .checked_add(i64::try_from(duration).map_err(|_| Error::Timestamp)?)
-                    .ok_or(Error::Timestamp)?;
-                Some(Timestamp {
-                    ticks: end,
-                    time_base,
-                })
-            } else {
-                None
-            };
+            self.end = end;
             self.keep(block, at, padding)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn keep(&mut self, mut block: PcmBlock, at: Timestamp, padding: i64) -> Result<()> {
@@ -357,7 +418,7 @@ impl FileDecoder {
                 .ok_or(Error::Timestamp)
         };
         let delay = if self.compensate {
-            self.engine.delay()
+            self.engine.delay(block.media())
         } else {
             0
         };
@@ -436,6 +497,19 @@ impl FileDecoder {
         if let Some(block) = self.output.take() {
             return Ok(Output::Ready(block));
         }
+        while let Engine::External(d) = &mut self.engine {
+            let decoded = match d.receive(self.compensate)? {
+                Output::Ready(decoded) => decoded,
+                Output::Pending => return Ok(Output::Pending),
+                Output::NeedInput => return Ok(Output::NeedInput),
+                Output::End => return Ok(Output::End),
+            };
+            self.end = decoded.end;
+            self.keep(decoded.block, decoded.at, decoded.padding)?;
+            if let Some(block) = self.output.take() {
+                return Ok(Output::Ready(block));
+            }
+        }
         if !self.finished {
             return Ok(Output::NeedInput);
         }
@@ -469,6 +543,7 @@ impl Session for FileDecoder {
             }
             #[cfg(feature = "opus_dec")]
             Engine::Opus(d) => d.finish().map_err(|_| Error::Damaged("Opus drain"))?,
+            Engine::External(d) if !self.finished => d.finish(self.compensate)?,
             _ => {}
         }
         self.finished = true;
@@ -476,7 +551,10 @@ impl Session for FileDecoder {
     }
 
     fn reset(&mut self) -> Result<()> {
-        self.engine = Engine::new(&self.stream, self.presentation.as_ref())?;
+        match &mut self.engine {
+            Engine::External(d) => d.reset()?,
+            engine => *engine = Engine::new(&self.stream, self.presentation.as_ref())?,
+        }
         self.finished = false;
         self.next = None;
         self.end = None;
@@ -485,5 +563,18 @@ impl Session for FileDecoder {
         self.output = None;
         self.trim = None;
         Ok(())
+    }
+
+    fn set_waker(&mut self, waker: &Waker) {
+        if let Engine::External(d) = &mut self.engine {
+            d.set_waker(waker);
+        }
+    }
+
+    fn wait(&self, limit: Duration) -> bool {
+        match &self.engine {
+            Engine::External(d) => d.wait(limit),
+            _ => false,
+        }
     }
 }
