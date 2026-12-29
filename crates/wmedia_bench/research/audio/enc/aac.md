@@ -32,7 +32,7 @@ Keep the inputs separate. FFmpeg's speed varied considerably between them. The g
 
 ## The encoder of Windows through our interface
 
-`mf::AacEncoder` calls the same encoder as FFmpeg's `aac_mf`. `bench audio enc aac check --backend mf` passes at 96, 128 and 192 kbit/s: FFmpeg decodes the streams without a warning, and to the right length with 1024 samples in front of the sound. A speed next to `aac_mf` is still to be recorded. The noise of `aac_mf` is in the tables below.
+`mf::AacEncoder` calls the same encoder as FFmpeg's `aac_mf`. `bench audio enc aac check --backend mf` passes at 96, 128 and 192 kbit/s: FFmpeg decodes the streams without a warning, and to the right length with 1024 samples in front of the sound. One saved run on `triangle-roll` at 128 kbit/s was as fast as `aac_mf`, at 94 times real time. The noise of `aac_mf` is in the tables below.
 
 The encoder takes 44.1 and 48 kHz with one, two or six channels, and only four bitrates for each number of channels. It refused 32 kHz, three channels and 224 kbit/s.
 

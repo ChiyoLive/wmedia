@@ -21,7 +21,7 @@ Linux used the standard harness. On M1 a separate experiment sampled the user an
 
 ## The decoder of Windows
 
-`mf::AacDecoder` calls the decoder that comes with Windows 11 (build 26300). `bench audio dec aac check --set conformance --backend mf` gave these results on 2026-12-29. A speed is still to be recorded.
+`mf::AacDecoder` calls the decoder that comes with Windows 11 (build 26300). `bench audio dec aac check --set conformance --backend mf` gave these results on 2026-12-29.
 
 - Windows refuses 155 of the 228 streams, nearly all because a program config element describes their channels. The rest have more than six channels.
 - 67 streams match within the limits of the standard. The six streams `al_sbr_sr_*_fsaac*` have an SNR of 32 to 42 dB. The spectrum in octaves agrees with the right output within 0.01 dB there. Our decoder meets the limits on all of them.
@@ -29,6 +29,7 @@ Linux used the standard harness. On M1 a separate experiment sampled the user an
 - Mono HE-AAC comes out with two equal channels if the core has 24 kHz or less. The bench compares one of them.
 - Windows hides damage. Packets with random bytes or a missing end still gave sound. An empty packet was the only one that failed, and afterwards the decoder refused everything until a flush.
 - Each block comes one packet late.
+- One saved run on `openarena-aac-48k` decoded at 691 times real time, next to 856 for FFmpeg's own decoder. It took 1.6 ms of CPU time per second of sound, FFmpeg 3.0 ms. The memory was 20 and 24 MiB.
 
 ## AAC-LC surround on x86-64
 
